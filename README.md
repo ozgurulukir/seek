@@ -3,7 +3,7 @@
 [![Build](https://img.shields.io/github/actions/workflow/status/ozgurulukir/seek/test.yml?branch=main)](https://github.com/ozgurulukir/seek/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Version](https://img.shields.io/github/v/release/ozgurulukir/seek)](https://github.com/ozgurulukir/seek/releases)
-[![Go](https://img.shields.io/badge/Go-1.25-00ADD8?logo=go)](go.mod)
+[![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?logo=go)](go.mod)
 
 > **Personal hybrid search engine (BM25 + Vector + Re-ranking) for source code, markdown notes, and AI agent conversations — with a 100% local/offline mode.**
 
@@ -125,7 +125,7 @@ irm https://raw.githubusercontent.com/ozgurulukir/seek/main/install.ps1 | iex
 ```
 
 <details>
-<summary><b>Build from Source</b> (Requires Go 1.25+ and CGO)</summary>
+<summary><b>Build from Source</b> (Requires Go 1.27+ and CGO)</summary>
 
 **Linux / macOS:**
 ```bash
@@ -136,7 +136,7 @@ ln -sf $(pwd)/bin/seek /usr/local/bin/seek
 
 **Windows (PowerShell):**
 ```powershell
-$env:CC="zig cc"; $env:CGO_ENABLED="1"
+$env:CC="zig cc"; $env:CXX="zig c++"; $env:CGO_ENABLED="1"
 go build -tags "fts5 sqlite_fts5" -o seek.exe .
 ```
 </details>
@@ -183,6 +183,8 @@ Deep-dive documentation and specialized guides (full index: [docs/index.md](docs
 | [AI Agent Skill Reference](skills/seek/SKILL.md) | Agent prompt instructions, query strategies, and CLI reference. |
 | [Semantic Tag Service](docs/semantic.md) | Optional local NLP service (NER, keyphrases, topics, LID) generating `tags`/`topics`/`entities`/`language` fast fields. |
 | [MCP Server](docs/mcp.md) | `seek mcp` — Model Context Protocol tools for Claude Code and other agents. |
+| [CLI Inventory](docs/cli-inventory.md) | Canonical top-level command surface, classification, and config profiles. |
+| [Search Benchmarks](docs/benchmarks.md) | `search-benchmark-game` methodology, FTS5 latency comparison, and hit-count agreement. |
 
 ## MCP Server
 
@@ -238,6 +240,7 @@ seek collection show <name>        # detailed per-collection info
 seek collection rename <old> <new> # rename the index label; source path unchanged
 seek collection reindex <name>     # re-read source, rebuild chunks/FTS/fast-fields + re-embed
 seek collection reindex <name> --semantic-only  # semantic fast-field backfill (no source/FTS/embeddings)
+seek collection reindex --all --allow-vector-space-change  # rebuild all collections after model/dimension change
 seek rm <name>                     # remove a collection from the index (compatibility alias)
 seek status                        # view collections & counts (compatibility alias)
 
@@ -263,10 +266,13 @@ seek service stop                  # stop the service
 seek service status                # inspect the service
 seek hooks install                 # install automatic conversation sync hooks
 seek hooks uninstall               # remove automatic conversation sync hooks
+seek hooks status                  # show installed hook health and recent activity
+seek hooks doctor                  # diagnose hook installation and binary resolution
 seek doctor [--fix-permissions]    # audit & repair private data permissions (0700/0600)
 seek uninstall --dry-run           # remove service/hooks/cache/config (preview first!)
 seek advanced analyze "<text>" --lang en  # tokenize and stem
 seek advanced parsers list        # view parser schemas and detection status
+seek bench index|serve|report      # search-benchmark-game corpus ingest, query protocol, and report
 ```
 
 > **Source files are never modified.** No `seek` management command — `add`,

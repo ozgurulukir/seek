@@ -16,7 +16,7 @@ is validated against this set.
 
 ## Canonical top-level command set
 
-There are **19** top-level command entries: 18 leaf commands plus the
+There are **20** top-level command entries: 19 leaf/subcommand roots plus the
 `advanced` group. This is verified by the `TestHelpGolden_TopLevel` snapshot,
 which lists every command kong exposes. The `check-stale-commands.sh` check
 derives its canonical token set from the snapshot's `Commands:` lines (awk
@@ -25,7 +25,7 @@ first field), so the `advanced schema` / `advanced parsers list` /
 
 ```
 add  rm  collection  sync  embed  search  analyze  status  service
-hooks  auth  config  advanced  schema  doctor  uninstall  parsers  fields  mcp
+hooks  auth  config  advanced  schema  doctor  uninstall  parsers  fields  bench  mcp
 ```
 
 ## Classification
@@ -37,7 +37,7 @@ concern only** — it never moves domain code or changes behavior (plan §3.2).
 |-----------------|-----------------------------------------------------------------|-----------|
 | **core**        | `add`, `collection`, `sync`, `search`                          | The default add → sync → search axis; `collection` manages the index these operate on. |
 | **maintenance** | `auth`, `config`, `embed`, `hooks`, `doctor`, `service`, `uninstall` | Provider credentials, config, periodic service, hooks, health/repair, teardown. |
-| **advanced**    | `fields`, `mcp`, and the `advanced` group (`schema`, `parsers`, `analyze`) | Schema/agent/observability surfaces. `schema`/`parsers`/`analyze` live under `seek advanced` (C4); `fields`/`mcp` stay top-level advanced. |
+| **advanced**    | `fields`, `bench`, `mcp`, and the `advanced` group (`schema`, `parsers`, `analyze`) | Schema/benchmark/agent/observability surfaces. `schema`/`parsers`/`analyze` live under `seek advanced` (C4); `fields`/`bench`/`mcp` stay top-level advanced. |
 | **compatibility** | `rm`, `status`                                                | Legacy aliases retained for existing user scripts/hooks. |
 
 Notes and judgment calls:
@@ -66,7 +66,7 @@ left untouched until the later cards that change them.
 
 | File / glob            | Top-level commands referenced |
 |------------------------|-------------------------------|
-| `README.md`            | add, sync, search, collection, rm, status, embed, auth, mcp, fields, service, hooks, doctor, uninstall, advanced |
+| `README.md`            | add, sync, search, collection, rm, status, embed, auth, mcp, fields, bench, service, hooks, doctor, uninstall, advanced |
 | `docs/semantic.md`     | sync, collection, search, fields |
 | `docs/mcp.md`          | mcp, search, fields, status |
 | `docs/query-guide.md`  | search, fields |
@@ -75,6 +75,7 @@ left untouched until the later cards that change them.
 | `docs/models.md`       | add, rm, embed, search, status, doctor |
 | `docs/extractors.md`   | add, sync |
 | `docs/local-setup.md`  | add, sync, embed, search, doctor |
+| `docs/benchmarks.md`   | *(narrative benchmark results; `seek bench` commands documented in CLI help)* |
 | `skills/seek/SKILL.md` | search, add, advanced, sync, embed, collection, status, rm, service, hooks, auth, config |
 | `skills/seek/references/filters.md`    | search, fields |
 | `skills/seek/references/collection-types.md` | add, collection, advanced, search, status |

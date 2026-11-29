@@ -6,7 +6,7 @@
 
 ## 📊 Embedding Models Comparison
 
-Some embedding models are **asymmetric**: they expect search queries and indexed documents to be marked differently (via text prefixes or API request fields). The **Query/Doc Prep** column shows what `seek` sends; models marked ⚠️ get the prep automatically (or via `task_prefix` config) — see [Task Prefixes](#️-task-prefixes-asymmetric-embedding-models).
+Some embedding models are **asymmetric**: they expect search queries and indexed documents to be marked differently (via text prefixes or API request fields). The **Query/Doc Prep** column shows what `seek` sends; models marked ⚠️ get the prep automatically (or via `task_prefix` config) — see [Task Prefixes](#-task-prefixes-asymmetric-embedding-models).
 
 | Provider / Model | Dimensions | Modality | Environment | Speed / Latency (CPU) | Code Search Support | Query/Doc Prep | Best For |
 |---|---|---|---|---|---|---|---|

@@ -5,7 +5,7 @@ cgo/SQLite dependency, so please read the build notes before starting.
 
 ## Prerequisites
 
-- Go 1.25+ (`go.mod` pins `go 1.25.0`)
+- Go 1.27+ (`go.mod` specifies `go 1.27.4`, auto-downloaded when `GOTOOLCHAIN=auto`)
 - CGO enabled (`CGO_ENABLED=1`) — `mattn/go-sqlite3` requires it
 - FTS5 build tags: every build/test command needs `-tags "fts5 sqlite_fts5"`
 
@@ -16,6 +16,8 @@ CGO_ENABLED=1 go build -tags "fts5 sqlite_fts5" -o /dev/null .   # or: make buil
 CGO_ENABLED=1 go test  -tags "fts5 sqlite_fts5" ./...             # or: make test
 CGO_ENABLED=1 go vet   -tags "fts5 sqlite_fts5" ./...
 gofmt -l cmd internal main.go third_party   # must print nothing
+bash scripts/check-stale-commands.sh
+make skill-services-check
 ```
 
 On Windows, prefer `CC="zig cc"` / `CXX="zig c++"` for builds that link

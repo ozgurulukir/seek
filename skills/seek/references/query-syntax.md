@@ -10,9 +10,10 @@ seek search "term1 OR term2"
 seek search "current NOT deprecated"
 ```
 
-FTS5 negation requires a positive match set. A standalone query such as
-`NOT deprecated` returns no keyword matches; combine `NOT` with a positive
-term as shown above.
+FTS5 requires a positive match set for every negation branch. Pure negations
+such as `NOT deprecated`, `NOT a AND NOT b`, or `go OR NOT rust` fail with an
+explicit error in both `--lex` and hybrid search; combine `NOT` with a positive
+term on the same branch as shown above.
 
 ## Phrase
 
@@ -60,7 +61,7 @@ seek search "query" --aggs "count"
 ## Autocomplete
 
 ```bash
-seek search "hel" --autocomplete
+seek search "hel" --autocomplete --autocomplete-max 10   # max capped at 100
 ```
 
 ## Text Analysis

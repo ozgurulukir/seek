@@ -92,6 +92,8 @@ seek search "query" --after 2024-01-01 --before 2024-12-31
 
 ## Chunk Type
 
+Supported values: `text` (default), `image` (unknown values return an error).
+
 ```bash
 seek search "query" --chunk-type image
 ```
@@ -159,8 +161,9 @@ seek search "term1 AND term2" --query-mode parsed
 ```
 
 Parsed queries follow FTS5's negation constraint: `current NOT deprecated`
-is valid, while standalone `NOT deprecated` has no positive match set and
-returns no keyword matches.
+is valid, while pure negations (`NOT deprecated`, `NOT a AND NOT b`, or
+`go OR NOT rust`) fail with an explicit error in both `--lex` and hybrid
+search because they have no positive match set.
 
 **When to use raw mode:**
 - Your query contains special characters that confuse the parser

@@ -14,12 +14,13 @@
    - **PDFs (`--pdf`):** Rasterizes pages to PNG via `go-fitz` for vision-language (VL) embedding; extracts embedded text for keyword search.
    - **Images (`--images`):** `.png`, `.jpg`, `.webp` indexed directly for multimodal embedding.
 
-2. **`xberg` Backend (`--docs`):**
+2. **`xberg` Backend (`--documents`):**
    - Universal converter for 100+ rich document formats:
      - Office documents: `.docx`, `.xlsx`, `.pptx`
      - E-books & Web: `.epub`, `.html`, `.htm`
      - Data: `.csv`, `.tsv`, `.eml`
    - Communicates with an `xberg serve` API endpoint via standard multipart uploads (`POST /extract`).
+   - `tools/xberg_server/server.py` enforces a 100 MiB upload limit (override via `XBERG_MAX_UPLOAD_BYTES`), returning HTTP `413` for larger files.
 
 ### Using `xberg` with `seek`:
 
@@ -27,8 +28,8 @@
 # 1. Start local xberg server on port 8001
 uv run tools/xberg_server/server.py
 
-# 2. Add collection with --docs
-seek add /path/to/documents --docs --name papers
+# 2. Add collection with --documents (--docs is a shortcut alias)
+seek add /path/to/documents --documents --name papers
 
 # 3. Sync
 seek sync

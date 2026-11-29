@@ -27,10 +27,13 @@ embeddings.
 ## Reference
 
 - [CLI Inventory & Command Classification](cli-inventory.md) — canonical command surface and classification.
+- [Search Benchmarks](benchmarks.md) — `search-benchmark-game` methodology and FTS5 benchmark results.
 - [Architecture Decision Records](adr/0001-cli-drop-decisions.md) — CLI drop decisions.
 - [Release notes](releases/) — per-version release notes.
 
 ## Other
 
 - [README](../README.md) — project overview, quickstart, and features.
+- [Contributing](../CONTRIBUTING.md) — prerequisites, build/test gate, and workflow.
+- [Security Policy](../SECURITY.md) — supported versions, vulnerability reporting, and data-flow scope.
 - [Agent skill reference](../skills/seek/SKILL.md) — agent prompt instructions and CLI reference.

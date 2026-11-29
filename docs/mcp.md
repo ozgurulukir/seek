@@ -10,9 +10,9 @@
 | `seek_fields` | `field` (omit for summary), `collection`, `prefix`, `limit` | No field → summary of all fields (`total_docs`, `fields[]` with `field_name`, `match_mode`, `distinct_values`, `doc_count`, `coverage_percent`); with field → JSON array of `{value, count}`. Same shapes as `seek fields --json` |
 | `seek_capabilities` | — | Structured JSON: `lexical`, `vector`, `vector_reason`, and suggested `fallback` arguments |
 | `seek_status` | — | JSON array of `{name, type, documents, chunks}` |
-| `seek_autocomplete` | `prefix` (required), `max` | `{query, suggestions[]}` |
+| `seek_autocomplete` | `prefix` (required), `max` (default `10`, capped at `100`) | `{query, suggestions[]}` |
 
-`content_kind` tells the agent what `content` holds: `"full"` (whole chunk text, chunk-level vector hits) or `"snippet"` (40-token FTS excerpt, document-level BM25/hybrid hits). See the [JSON output](#) contract in the README for details.
+`content_kind` tells the agent what `content` holds: `"full"` (whole chunk text, chunk-level vector hits) or `"snippet"` (40-token FTS excerpt, document-level BM25/hybrid hits). Each `seek_search` hit shares the [`internal/search/wire.go`](../internal/search/wire.go) JSON shape (`chunk_id`, `document_id`, `seq`, `title`, `path`, `collection`, `content`, `content_kind`, `score`, `chunk_type`, `image_path`, `start_line`, `end_line`), matching `seek search --json` (including `-C` context expansion).
 
 Explicit `vec: true` stays an error when no embedding client is available. The error includes `isError: true`, structured `code: "vector_unavailable"`, the reason, and `fallback: {"lex": true, "vec": false}`. Clients can inspect `seek_capabilities` before choosing a mode, then retry lexical search deliberately. Availability combines an initialized embedding client with a configuration that permits using it — the same state `seek sync --json` reports as `embeddings` — but it does not promise endpoint health or indexed vectors.
 

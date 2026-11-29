@@ -24,9 +24,11 @@ By default (`search.query_mode: parsed`), queries are parsed into an AST. If syn
   `current NOT deprecated`
   `(postgres OR sqlite) AND "connection pool"`
 
-  FTS5 requires a positive match set for negation, so a standalone query such
-  as `NOT deprecated` returns no keyword matches. Combine `NOT` with a positive
-  term as shown above.
+  FTS5 requires a positive match set for every negation branch, so pure
+  negations such as `NOT deprecated`, `NOT a AND NOT b`, or `go OR NOT rust`
+  fail with an explicit error in both `--lex` and hybrid search rather than
+  returning silent or masked results. Combine `NOT` with a positive term on
+  the same branch (`current NOT deprecated`).
 - **Exact Phrases:** `"deploy the gateway"`
 - **Prefix Matching:** `handl*` (matches `handle`, `handler`, `handling`)
 - **Field-Scoped Queries:** `title:migration`, `content:sql`
@@ -59,7 +61,7 @@ seek search "test" --path "internal/store/*"
 # Filter by date range (RFC3339)
 seek search "summary" --after 2026-01-01 --before 2026-12-31
 
-# Filter by chunk type (text vs extracted screenshot images)
+# Filter by chunk type (supported: text, image; unknown values return an error)
 seek search "layout error" --chunk-type image
 ```
 
