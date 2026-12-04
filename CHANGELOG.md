@@ -5,6 +5,11 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **refactor(search): remove the unused FST autocomplete implementation**: the
+  vellum-based `internal/search/autocomplete.go` module (and its tests) had no
+  production callers — autocomplete in both the CLI and MCP runs through
+  `store.AutocompleteTerms` over the FTS vocab table. Removing it drops the
+  `blevesearch/vellum` dependency entirely. No user-visible behavior changes.
 - **fix(mcp): cap the context expansion radius at 50 chunks**: `seek_search`'s
   `context` argument (and `seek search --context`) now clamps to 50
   surrounding chunks, bounding one response's expansion to
