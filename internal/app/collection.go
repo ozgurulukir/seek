@@ -312,7 +312,7 @@ func (s *CollectionService) reindexCollections(ctx context.Context, cols []store
 
 func (s *CollectionService) restoreEmbeddingSpace(ctx context.Context, backup *store.EmbeddingSpaceBackup, err error) error {
 	if restoreErr := s.store.RestoreEmbeddingSpace(ctx, backup); restoreErr != nil {
-		return fmt.Errorf("%w; restore embedding space: %v", err, restoreErr)
+		return fmt.Errorf("%w; restore embedding space: %w", err, restoreErr)
 	}
 	return err
 }

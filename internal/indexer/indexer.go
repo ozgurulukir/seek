@@ -257,6 +257,14 @@ func (idx *Indexer) recordFailure(path, kind string, err error) {
 	idx.addSyncFailure(path, kind, err.Error())
 }
 
+// failFile is the per-file failure path shared by the conversation sync
+// loop: one WARN line (counted toward the sync summary) plus one
+// SyncReport.Errors entry. Callers count the file as failed and continue.
+func (idx *Indexer) failFile(path, kind, stage string, err error) {
+	idx.warnf("  WARN: %s %s: %v\n", stage, path, err)
+	idx.recordFailure(path, kind, err)
+}
+
 // LastReport returns a snapshot of the most recent collection sync report.
 func (idx *Indexer) LastReport() SyncReport {
 	idx.mu.Lock()
@@ -357,8 +365,7 @@ func (idx *Indexer) syncConversation(
 		// stored mtime for genuinely unchanged files so cursors stay fresh.
 		unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
 		if err != nil {
-			idx.warnf("  WARN: skip check %s: %v\n", f.Path, err)
-			idx.recordFailure(f.Path, "persistence", err)
+			idx.failFile(f.Path, "persistence", "skip check", err)
 			failed++
 			continue
 		}
@@ -372,16 +379,14 @@ func (idx *Indexer) syncConversation(
 			// A store failure is not "document absent": falling through would
 			// trigger a wasteful full re-parse or a spurious failure with no
 			// root cause (review 2026-09-17 L14).
-			idx.warnf("  WARN: look up document %s: %v\n", f.Path, err)
-			idx.recordFailure(f.Path, "persistence", err)
+			idx.failFile(f.Path, "persistence", "look up document", err)
 			failed++
 			continue
 		}
 
 		lineCount, err := source.CountLinesContext(idx.ctx(), f.Path)
 		if err != nil {
-			idx.warnf("  WARN: count lines %s: %v\n", f.Path, err)
-			idx.recordFailure(f.Path, "scan", err)
+			idx.failFile(f.Path, "scan", "count lines", err)
 			failed++
 			continue
 		}
@@ -398,8 +403,7 @@ func (idx *Indexer) syncConversation(
 
 		batch, err := parseFile(f.Path, fromLine)
 		if err != nil {
-			idx.warnf("  WARN: parse %s: %v\n", f.Path, err)
-			idx.recordFailure(f.Path, "scan", err)
+			idx.failFile(f.Path, "scan", "parse", err)
 			failed++
 			continue
 		}
@@ -413,8 +417,7 @@ func (idx *Indexer) syncConversation(
 			// would re-parse this file on every subsequent sync.
 			if existing != nil && fromLine > 0 {
 				if err := idx.db.UpdateDocumentContentHashAndLineCountContext(idx.ctx(), existing.ID, f.ContentHash, lineCount); err != nil {
-					idx.warnf("  WARN: update content hash %s: %v\n", f.Path, err)
-					idx.recordFailure(f.Path, "persistence", err)
+					idx.failFile(f.Path, "persistence", "update content hash", err)
 					failed++
 					continue
 				}
@@ -459,8 +462,7 @@ func (idx *Indexer) syncConversation(
 		if fromLine > 0 && text != "" {
 			prior, loadErr := idx.db.ListChunksForDocumentContext(idx.ctx(), existing.ID)
 			if loadErr != nil {
-				idx.warnf("  WARN: load chunks %s: %v\n", f.Path, loadErr)
-				idx.recordFailure(f.Path, "persistence", loadErr)
+				idx.failFile(f.Path, "persistence", "load chunks", loadErr)
 				failed++
 				continue
 			}
@@ -471,8 +473,7 @@ func (idx *Indexer) syncConversation(
 		}
 		docID, err := idx.writeConversationDocument(request, fromLine)
 		if err != nil {
-			idx.warnf("  WARN: index %s: %v\n", f.Path, err)
-			idx.recordFailure(f.Path, "persistence", err)
+			idx.failFile(f.Path, "persistence", "index", err)
 			failed++
 			continue
 		}

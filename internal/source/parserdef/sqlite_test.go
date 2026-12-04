@@ -57,8 +57,11 @@ func createFixtureDB(t *testing.T, path string) {
 		}
 	}
 
-	// Session 1: a normal conversation.
-	ts1 := time.Now().Add(-1 * time.Hour).UnixMilli()
+	// Fixed base timestamp, deliberately not second-aligned, so every cursor
+	// stays sub-second and the tests are deterministic across machines and
+	// clocks (time.Now() fixtures landed on exact seconds ~1e-6 of the time).
+	const fixedBase int64 = 1733160000345
+	ts1 := fixedBase - 3600000
 	db.Exec(`INSERT INTO session (id, title, directory, parent_id, time_updated) VALUES (?, ?, ?, ?, ?)`,
 		"sess-1", "Test Session One", "/home/user/project-a", "", ts1)
 
@@ -81,7 +84,7 @@ func createFixtureDB(t *testing.T, path string) {
 		"part-3", "msg-3", "sess-1", ts1+2000, `{"type":"tool","state":{"output":"Tool ran successfully"}}`)
 
 	// Session 2: child session (parent_id set) — should still be indexed.
-	ts2 := time.Now().UnixMilli()
+	ts2 := fixedBase
 	db.Exec(`INSERT INTO session (id, title, directory, parent_id, time_updated) VALUES (?, ?, ?, ?, ?)`,
 		"sess-2", "", "/home/user/project-b", "sess-1", ts2)
 	db.Exec(`INSERT INTO message (id, session_id, time_created, data) VALUES (?, ?, ?, ?)`,
@@ -244,7 +247,7 @@ func TestSQLiteDriverIncrementalSubSecondCursor(t *testing.T) {
 		}
 	}
 	if testSession == nil {
-		t.Skip("no session with sub-second cursor — fixture needs updating")
+		t.Fatalf("no session with a sub-second cursor — the fixed fixture timestamps are no longer sub-second")
 	}
 
 	// Simulate the correct indexer round-trip: cursor → UnixMilli → since.

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -153,9 +152,10 @@ func TestEmbeddingCapability(t *testing.T) {
 		cfg := appConfigFor(t, func(c *config.Config) {
 			c.Embedding.APIKey = ""
 		})
-		if os.Getenv("SEEK_TEST_API_KEY") != "" {
-			t.Skip("ambient key present")
-		}
+		// Pin the ambient env even on machines exporting SEEK_TEST_API_KEY:
+		// production code never reads that variable, so the empty key must
+		// drive the gate regardless of the developer's shell environment.
+		t.Setenv("SEEK_TEST_API_KEY", "")
 		ok, why := embed.EmbeddingCapability(cfg)
 		if ok {
 			t.Error("expected not ready without a key")
