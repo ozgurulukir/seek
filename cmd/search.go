@@ -280,10 +280,30 @@ func (c *SearchCmd) printResults(results []search.Result) {
 	fmt.Println()
 }
 
+// maxContextRadius caps the context expansion radius shared by `seek search
+// --context` and the MCP seek_search context argument. Without a cap one
+// request can materialize limit × (2·radius+1) chunks; every other response
+// size on the MCP surface is already bounded (maxMCPResults,
+// clampAutocompleteMax), so the radius is the last unbounded input.
+const maxContextRadius = 50
+
+// clampContextRadius bounds an expansion radius to maxContextRadius; values
+// <= 0 stay 0 (expansion off).
+func clampContextRadius(radius int) int {
+	if radius <= 0 {
+		return 0
+	}
+	if radius > maxContextRadius {
+		return maxContextRadius
+	}
+	return radius
+}
+
 // expandContext expands each hit with surrounding chunks, shared by the CLI
 // human output and the MCP context argument. Applied after EnrichContent;
 // content_kind is unaffected (it is derived from ChunkID).
 func expandContext(db *store.Store, radius int, results []search.Result) {
+	radius = clampContextRadius(radius)
 	if radius <= 0 {
 		return
 	}
