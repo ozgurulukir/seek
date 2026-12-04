@@ -5,6 +5,17 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **perf(pipeline): stream pending chunks in keyset pages during realtime/VL
+  embedding**: the realtime and VL passes materialized every pending chunk
+  with full content in one slice before embedding (~1 GB+ of chunk text at 1M
+  pending chunks). They now fetch keyset-paginated pages of 500
+  (`GetChunksWithoutEmbeddingPageContext`) mirrored by an exact
+  `CountChunksWithoutEmbeddingContext`, so a large backlog streams through
+  the embed batches instead of loading into memory. Batch mode keeps the
+  full fetch (the async provider batch uploads the whole input set by
+  design) and now rejects multimodal models before fetching, even when
+  nothing is pending. Progress lines are now pass-cumulative and stay exact
+  across pages.
 - **refactor(search): remove the unused FST autocomplete implementation**: the
   vellum-based `internal/search/autocomplete.go` module (and its tests) had no
   production callers — autocomplete in both the CLI and MCP runs through

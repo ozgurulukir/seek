@@ -401,6 +401,131 @@ func (s *Store) getChunksWithoutEmbedding(force bool, typ CollectionType, filter
 	return s.getChunksWithoutEmbeddingContext(context.Background(), force, typ, filterType)
 }
 
+// pendingChunkScope selects the scope of the pending-chunk count and
+// page-fetch queries. Priority mirrors fetchPendingChunks: a non-zero
+// CollectionID wins over a non-empty Type; both zero/empty means every
+// collection.
+type pendingChunkScope struct {
+	collectionID int64
+	typ          CollectionType
+}
+
+// fromClause returns the FROM/JOIN shape for the scope.
+func (sc pendingChunkScope) fromClause() string {
+	switch {
+	case sc.collectionID != 0:
+		return " FROM chunks JOIN documents d ON d.id = chunks.document_id"
+	case sc.typ != "":
+		return " FROM chunks JOIN documents d ON d.id = chunks.document_id JOIN collections c ON c.id = d.collection_id"
+	default:
+		return " FROM chunks"
+	}
+}
+
+// pendingChunkWhere assembles the WHERE clause shared by the pending-chunk
+// count and page-fetch queries so their predicates cannot drift apart.
+// pendingOnly adds chunks.embedding IS NULL unless force re-embeds the whole
+// scope; the collection and type filters join with the correct WHERE/AND
+// connector (the type filter only applies when the scope is type-scoped —
+// the collection scope has no c alias).
+func pendingChunkWhere(pendingOnly bool, sc pendingChunkScope) (string, []interface{}) {
+	var clause string
+	var args []interface{}
+	if pendingOnly {
+		clause = " WHERE chunks.embedding IS NULL"
+	}
+	if sc.collectionID != 0 {
+		if clause == "" {
+			clause = " WHERE"
+		} else {
+			clause += " AND"
+		}
+		clause += " d.collection_id = ?"
+		args = append(args, sc.collectionID)
+	}
+	if sc.collectionID == 0 && sc.typ != "" {
+		if clause == "" {
+			clause = " WHERE"
+		} else {
+			clause += " AND"
+		}
+		clause += " c.type = ?"
+		args = append(args, sc.typ)
+	}
+	return clause, args
+}
+
+// scanPendingChunkRows scans a pending-chunk result set, decoding chunk text
+// through the shared decodeChunkText policy.
+func scanPendingChunkRows(rows *sql.Rows) ([]Chunk, error) {
+	var chunks []Chunk
+	for rows.Next() {
+		var c Chunk
+		var contentZstd []byte
+		if err := rows.Scan(&c.ID, &c.DocumentID, &c.Seq, &c.Content, &contentZstd, &c.ChunkType, &c.ImagePath); err != nil {
+			return nil, err
+		}
+		var err error
+		if c.Content, err = decodeChunkText(c.Content, contentZstd, fmt.Sprintf("chunk %d", c.ID)); err != nil {
+			return nil, err
+		}
+		chunks = append(chunks, c)
+	}
+	return chunks, rows.Err()
+}
+
+// CountChunksWithoutEmbeddingContext returns (total, images) for the pending
+// chunk set of the given scope, mirroring the fetch predicate exactly:
+// force=true counts all chunks in scope, force=false only chunks whose
+// embedding is NULL. images counts COALESCE(chunk_type,'text')='image' rows.
+// The streaming embed pass uses it to size progress output without loading
+// chunk content.
+func (s *Store) CountChunksWithoutEmbeddingContext(ctx context.Context, collectionID int64, typ CollectionType, force bool) (total int, images int, err error) {
+	sc := pendingChunkScope{collectionID: collectionID, typ: typ}
+	from := sc.fromClause()
+	where, whereArgs := pendingChunkWhere(!force, sc)
+	query := `SELECT COUNT(*), COALESCE(SUM(CASE WHEN COALESCE(chunks.chunk_type, ?) = ? THEN 1 ELSE 0 END), 0)` + from + where
+	args := make([]interface{}, 0, 2+len(whereArgs))
+	args = append(args, ChunkTypeText, ChunkTypeImage)
+	args = append(args, whereArgs...)
+	var total64, images64 int64
+	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&total64, &images64); err != nil {
+		return 0, 0, err
+	}
+	return int(total64), int(images64), nil
+}
+
+// GetChunksWithoutEmbeddingPageContext returns one keyset page (ordered by
+// chunks.id, strictly greater than afterID) of pending chunks for the scope,
+// decoded like the full-fetch methods. Streaming pages keeps a large backlog
+// from materializing with full content in one slice (audit 2026-12-05 P1).
+// Chunks persisted mid-pass drop out of the pendingOnly predicate without
+// affecting keyset advancement, since processed pages are id-ascending.
+func (s *Store) GetChunksWithoutEmbeddingPageContext(ctx context.Context, collectionID int64, typ CollectionType, afterID int64, limit int, force bool) ([]Chunk, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("pending chunk page size must be positive, got %d", limit)
+	}
+	sc := pendingChunkScope{collectionID: collectionID, typ: typ}
+	from := sc.fromClause()
+	where, whereArgs := pendingChunkWhere(!force, sc)
+	if where == "" {
+		where = " WHERE chunks.id > ?"
+	} else {
+		where += " AND chunks.id > ?"
+	}
+	whereArgs = append(whereArgs, afterID, limit)
+	query := `SELECT chunks.id, chunks.document_id, chunks.seq, chunks.content, chunks.content_zstd, COALESCE(chunks.chunk_type, ?), COALESCE(chunks.image_path, '')` + from + where + " ORDER BY chunks.id LIMIT ?"
+	args := make([]interface{}, 0, 1+len(whereArgs))
+	args = append(args, ChunkTypeText)
+	args = append(args, whereArgs...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanPendingChunkRows(rows)
+}
+
 func (s *Store) getChunksWithoutEmbeddingContext(ctx context.Context, force bool, typ CollectionType, filterType bool) ([]Chunk, error) {
 	query := `SELECT chunks.id, chunks.document_id, chunks.seq, chunks.content, chunks.content_zstd, COALESCE(chunks.chunk_type, ?), COALESCE(chunks.image_path, '') FROM chunks`
 	args := []interface{}{ChunkTypeText}

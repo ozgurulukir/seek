@@ -1,0 +1,146 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"testing"
+)
+
+// seedPendingChunks builds one markdown collection whose documents each hold
+// one pending text chunk, returning the collection id.
+func seedPendingChunks(t *testing.T, s *Store, n int) int64 {
+	t.Helper()
+	col, err := s.CreateCollection("pending-page", CollectionTypeMarkdown, t.TempDir(), "*.md")
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	for i := 0; i < n; i++ {
+		docID, err := s.UpsertDocument(col.ID, fmt.Sprintf("n%d.md", i), "Note", fmt.Sprintf("h%d", i), 1.0, 1)
+		if err != nil {
+			t.Fatalf("UpsertDocument %d: %v", i, err)
+		}
+		if err := s.InsertChunk(docID, 0, fmt.Sprintf("content %d", i), nil); err != nil {
+			t.Fatalf("InsertChunk %d: %v", i, err)
+		}
+	}
+	return col.ID
+}
+
+func TestGetChunksWithoutEmbeddingPage_KeysetWalk(t *testing.T) {
+	s := newTestStore(t)
+	seedPendingChunks(t, s, 7)
+
+	ctx := context.Background()
+	var seen []int64
+	last := int64(0)
+	for {
+		page, err := s.GetChunksWithoutEmbeddingPageContext(ctx, 0, "", last, 3, false)
+		if err != nil {
+			t.Fatalf("page after %d: %v", last, err)
+		}
+		if len(page) > 3 {
+			t.Fatalf("page size %d exceeds limit 3", len(page))
+		}
+		for _, c := range page {
+			if c.ID <= last {
+				t.Fatalf("keyset violated: chunk %d not greater than cursor %d", c.ID, last)
+			}
+			seen = append(seen, c.ID)
+		}
+		if len(page) == 0 {
+			break
+		}
+		last = page[len(page)-1].ID
+		if len(page) < 3 {
+			break
+		}
+	}
+	if len(seen) != 7 {
+		t.Fatalf("expected 7 chunks across pages, got %d", len(seen))
+	}
+	for i := 1; i < len(seen); i++ {
+		if seen[i] <= seen[i-1] {
+			t.Fatalf("ids not ascending: %v", seen)
+		}
+	}
+}
+
+func TestCountChunksWithoutEmbedding_MirrorsFetchPredicate(t *testing.T) {
+	s := newTestStore(t)
+	colID := seedPendingChunks(t, s, 4)
+
+	ctx := context.Background()
+	total, images, err := s.CountChunksWithoutEmbeddingContext(ctx, 0, "", false)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if total != 4 || images != 0 {
+		t.Fatalf("expected (4, 0), got (%d, %d)", total, images)
+	}
+
+	// Persist one embedding: the pending count must drop, the force count must
+	// not, and the page fetch must agree with the count.
+	first, err := s.GetChunksWithoutEmbeddingPageContext(ctx, 0, "", 0, 1, false)
+	if err != nil {
+		t.Fatalf("first page: %v", err)
+	}
+	if len(first) != 1 {
+		t.Fatalf("expected 1 chunk in page, got %d", len(first))
+	}
+	if err := s.PersistChunkEmbeddingsBatchContext(ctx, []ChunkEmbeddingUpdate{{ChunkID: first[0].ID, Embedding: []float32{0.1, 0.2}}}); err != nil {
+		t.Fatalf("persist embedding: %v", err)
+	}
+	total, _, err = s.CountChunksWithoutEmbeddingContext(ctx, 0, "", false)
+	if err != nil {
+		t.Fatalf("count after persist: %v", err)
+	}
+	if total != 3 {
+		t.Fatalf("expected 3 pending after persist, got %d", total)
+	}
+	total, _, err = s.CountChunksWithoutEmbeddingContext(ctx, 0, "", true)
+	if err != nil {
+		t.Fatalf("force count: %v", err)
+	}
+	if total != 4 {
+		t.Fatalf("expected force count 4, got %d", total)
+	}
+
+	// Collection scope counts only that collection's chunks.
+	total, _, err = s.CountChunksWithoutEmbeddingContext(ctx, colID, "", false)
+	if err != nil {
+		t.Fatalf("collection-scoped count: %v", err)
+	}
+	if total != 3 {
+		t.Fatalf("expected collection-scoped count 3, got %d", total)
+	}
+}
+
+func TestCountChunksWithoutEmbedding_CountsImageChunks(t *testing.T) {
+	s := newTestStore(t)
+	col, err := s.CreateCollection("img-count", CollectionTypeImages, t.TempDir(), "*.png")
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	docID, err := s.UpsertDocument(col.ID, "img.png", "Image", "ih1", 1.0, 1)
+	if err != nil {
+		t.Fatalf("UpsertDocument: %v", err)
+	}
+	if err := s.InsertImageChunk(docID, 0, "caption", "img.png", nil); err != nil {
+		t.Fatalf("InsertImageChunk: %v", err)
+	}
+	total, images, err := s.CountChunksWithoutEmbeddingContext(context.Background(), 0, "", false)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if total != 1 || images != 1 {
+		t.Fatalf("expected (1, 1), got (%d, %d)", total, images)
+	}
+}
+
+func TestGetChunksWithoutEmbeddingPage_RejectsNonPositiveLimit(t *testing.T) {
+	s := newTestStore(t)
+	seedPendingChunks(t, s, 1)
+	if _, err := s.GetChunksWithoutEmbeddingPageContext(context.Background(), 0, "", 0, 0, false); err == nil {
+		t.Fatal("expected an error for limit 0, got none")
+	}
+}

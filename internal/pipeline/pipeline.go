@@ -136,13 +136,22 @@ type Pipeline struct {
 	db       *store.Store
 	indexer  *indexer.Indexer
 	provider embed.Provider
+	// pageSize is the keyset page size for streaming pending chunks into the
+	// realtime/VL passes (batchPendingChunkPage by default; tests shrink it
+	// to force page boundaries).
+	pageSize int
 }
+
+// batchPendingChunkPage is the keyset page size for streaming pending chunks
+// into the realtime/VL embed passes, aligned with the store's batch-500
+// convention.
+const batchPendingChunkPage = 500
 
 func New(cfg *config.AppConfig, db *store.Store, idx *indexer.Indexer, provider embed.Provider) *Pipeline {
 	// Normalize typed-nil capabilities and default RealtimeEmbeddings so mode
 	// selection sees a consistent capability contract regardless of how the
 	// bundle was constructed.
-	return &Pipeline{cfg: cfg, db: db, indexer: idx, provider: provider.NormalizeCapabilities()}
+	return &Pipeline{cfg: cfg, db: db, indexer: idx, provider: provider.NormalizeCapabilities(), pageSize: batchPendingChunkPage}
 }
 
 // Sync indexes one collection and, unless disabled, embeds only the chunks
@@ -199,7 +208,7 @@ func EmbedPendingContext(ctx context.Context, cfg *config.AppConfig, db *store.S
 	if err != nil {
 		return err
 	}
-	return (&Pipeline{cfg: cfg, db: db, provider: provider}).embedPendingContext(ctx, opts, log)
+	return (&Pipeline{cfg: cfg, db: db, provider: provider, pageSize: batchPendingChunkPage}).embedPendingContext(ctx, opts, log)
 }
 
 func (p *Pipeline) embedPendingContext(ctx context.Context, opts Options, log Logger) error {
@@ -238,26 +247,45 @@ func (p *Pipeline) embedPendingContext(ctx context.Context, opts Options, log Lo
 		return err
 	}
 
-	textChunks, imageChunks, err := p.fetchPendingChunks(ctx, opts, log)
-	if err != nil {
-		return err
+	if mode == ModeBatch {
+		// The async provider batch uploads the whole pending set by design,
+		// so the full fetch stays. Multimodal models are rejected up front:
+		// the batch API is text-only.
+		if cfg.Config.Embedding.IsMultimodal() {
+			return fmt.Errorf("async provider batch is text-only; multimodal models use the realtime request batch (remove --batch or set embedding.mode: realtime)")
+		}
+		textChunks, imageChunks, err := p.fetchPendingChunks(ctx, opts, log)
+		if err != nil {
+			return err
+		}
+		if len(textChunks)+len(imageChunks) == 0 {
+			return nil
+		}
+		deferVectorUpdate := opts.Force && opts.VectorIndex
+		if p.provider.Document == nil {
+			return fmt.Errorf("text embedding client unavailable — check embedding.api_key")
+		}
+		return p.embedBatchPending(ctx, textChunks, imageChunks, log, deferVectorUpdate)
 	}
-	totalChunks := len(textChunks) + len(imageChunks)
-	if totalChunks == 0 {
+
+	// Realtime/VL passes stream the pending set in keyset pages of
+	// batchPendingPage chunks instead of materializing every pending chunk
+	// with full content in one slice (audit 2026-12-05 P1: ~1 GB+ of chunk
+	// text at 1M pending chunks). The COUNT mirrors the fetch predicate, so
+	// the upfront totals stay exact.
+	total, images, err := p.db.CountChunksWithoutEmbeddingContext(ctx, opts.CollectionID, store.CollectionType(opts.Type), opts.Force)
+	if err != nil {
+		return fmt.Errorf("count pending chunks: %w", err)
+	}
+	if total == 0 {
+		log.Printf("All chunks already have embeddings.")
 		return nil
 	}
-
+	log.Printf("Found %d chunks needing embeddings (%d text, %d image)", total, total-images, images)
 	deferVectorUpdate := opts.Force && opts.VectorIndex
-	if cfg.Config.Embedding.IsMultimodal() {
-		if err := p.embedMultimodalPending(ctx, mode, totalChunks, textChunks, imageChunks, log, deferVectorUpdate); err != nil {
-			return err
-		}
-	} else {
-		if err := p.embedStandardPending(ctx, mode, textChunks, imageChunks, log, deferVectorUpdate); err != nil {
-			return err
-		}
+	if err := p.streamPendingChunks(ctx, opts, log, total-images, images, deferVectorUpdate); err != nil {
+		return err
 	}
-
 	return p.syncVectorIndexIfNeeded(ctx, opts, log)
 }
 
@@ -293,62 +321,114 @@ func (p *Pipeline) fetchPendingChunks(ctx context.Context, opts Options, log Log
 	return textChunks, imageChunks, nil
 }
 
-func (p *Pipeline) embedMultimodalPending(ctx context.Context, mode Mode, totalChunks int, textChunks, imageChunks []store.Chunk, log Logger, deferVectorUpdate bool) error {
-	if mode == ModeBatch {
-		return fmt.Errorf("async provider batch is text-only; multimodal models use the realtime request batch (remove --batch or set embedding.mode: realtime)")
-	}
-	vlClient := p.provider.VLQuery
-	if vlClient == nil {
-		return fmt.Errorf("multimodal embedding client unavailable — check embedding.vl_base_url")
-	}
-	var updated int
-	if len(textChunks) > 0 {
-		if p.provider.VLText == nil {
-			return fmt.Errorf("multimodal text embedding capability unavailable")
+// streamPendingChunks processes the realtime/VL pending set in keyset pages
+// of batchPendingPage chunks so a large backlog never materializes with full
+// content in one slice (audit 2026-12-05 P1). The vector index is refreshed
+// once at the end by the caller; deferVectorUpdate and the text/image split
+// stay per page. textTotal/imageTotal come from the COUNT query that mirrors
+// the fetch predicate, so progress lines stay exact without loading content.
+func (p *Pipeline) streamPendingChunks(ctx context.Context, opts Options, log Logger, textTotal, imageTotal int, deferVectorUpdate bool) error {
+	multimodal := p.cfg.Config.Embedding.IsMultimodal()
+	if multimodal {
+		if p.provider.VLQuery == nil {
+			return fmt.Errorf("multimodal embedding client unavailable — check embedding.vl_base_url")
 		}
-		count, err := embedVLTextContext(ctx, p.db, p.provider.VLText, textChunks, log, deferVectorUpdate)
-		updated += count
-		if err != nil {
+	} else if p.provider.Document == nil {
+		return fmt.Errorf("text embedding client unavailable — check embedding.api_key")
+	}
+	if imageTotal > 0 && !multimodal {
+		log.Printf("  WARN: %d image chunks skipped (model %q does not support multimodal)", imageTotal, p.cfg.Config.Embedding.Model)
+		log.Printf("  To embed images, set model to a multimodal model (e.g. qwen3-vl-embedding) or set embedding.multimodal: true")
+	}
+	var textUpdated, imageUpdated int
+	if multimodal {
+		if textTotal > 0 {
+			log.Printf("Embedding %d text chunks via VL realtime API...", textTotal)
+		}
+		if imageTotal > 0 {
+			log.Printf("Embedding %d image chunks via VL realtime API...", imageTotal)
+		}
+	} else if textTotal > 0 {
+		log.Printf("Using realtime API (synchronous)...\n")
+	}
+
+	for afterID := int64(0); ; {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-	}
-	if len(imageChunks) > 0 {
-		if p.provider.VLImage == nil {
-			return fmt.Errorf("multimodal image embedding capability unavailable")
-		}
-		count, err := embedVLImagesContext(ctx, p.db, p.provider.VLImage, imageChunks, log, deferVectorUpdate)
-		updated += count
+		page, err := p.db.GetChunksWithoutEmbeddingPageContext(ctx, opts.CollectionID, store.CollectionType(opts.Type), afterID, p.pageSize, opts.Force)
 		if err != nil {
-			return err
+			return fmt.Errorf("fetch pending chunk page: %w", err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		var pageText, pageImage []store.Chunk
+		for _, ch := range page {
+			if ch.ChunkType == store.ChunkTypeImage {
+				pageImage = append(pageImage, ch)
+			} else {
+				pageText = append(pageText, ch)
+			}
+		}
+		if multimodal {
+			if len(pageText) > 0 {
+				if p.provider.VLText == nil {
+					return fmt.Errorf("multimodal text embedding capability unavailable")
+				}
+				if err := embedVLTextContext(ctx, p.db, p.provider.VLText, pageText, log, deferVectorUpdate, &textUpdated, textTotal); err != nil {
+					return err
+				}
+			}
+			if len(pageImage) > 0 {
+				if p.provider.VLImage == nil {
+					return fmt.Errorf("multimodal image embedding capability unavailable")
+				}
+				if err := embedVLImagesContext(ctx, p.db, p.provider.VLImage, pageImage, log, deferVectorUpdate, &imageUpdated, imageTotal); err != nil {
+					return err
+				}
+			}
+		} else if len(pageText) > 0 {
+			texts := make([]string, len(pageText))
+			for i, ch := range pageText {
+				texts[i] = ch.Content
+			}
+			if err := embedRealtimeContext(ctx, p.db, p.provider.Document, pageText, texts, log, deferVectorUpdate, &textUpdated, textTotal); err != nil {
+				return err
+			}
+		}
+		afterID = page[len(page)-1].ID
+		if len(page) < p.pageSize {
+			break
 		}
 	}
-	log.Printf("Embedded %d/%d chunks via VL API", updated, totalChunks)
+	log.Printf("\n")
+	if multimodal {
+		log.Printf("Embedded %d/%d chunks via VL API", textUpdated+imageUpdated, textTotal+imageTotal)
+	} else if textTotal > 0 {
+		log.Printf("Embedded %d/%d text chunks", textUpdated, textTotal)
+	}
 	return nil
 }
 
-func (p *Pipeline) embedStandardPending(ctx context.Context, mode Mode, textChunks, imageChunks []store.Chunk, log Logger, deferVectorUpdate bool) error {
+// embedBatchPending runs the async provider batch over the whole pending set
+// (batch mode uploads everything by design, so it keeps the full fetch) and
+// persists the returned embeddings in one pass. Multimodal models never reach
+// here: the batch API is text-only and the multimodal rejection happens up
+// front in the pass entry.
+func (p *Pipeline) embedBatchPending(ctx context.Context, textChunks, imageChunks []store.Chunk, log Logger, deferVectorUpdate bool) error {
 	if len(imageChunks) > 0 {
-		log.Printf("  WARNING: %d image chunks skipped (model %q does not support multimodal)", len(imageChunks), p.cfg.Config.Embedding.Model)
+		log.Printf("  WARN: %d image chunks skipped (model %q does not support multimodal)", len(imageChunks), p.cfg.Config.Embedding.Model)
 		log.Printf("  To embed images, set model to a multimodal model (e.g. qwen3-vl-embedding) or set embedding.multimodal: true")
 	}
-	embedClient := p.provider.Document
-	if embedClient == nil {
-		return fmt.Errorf("text embedding client unavailable — check embedding.api_key")
-	}
-	// Nothing to embed text-wise (only image chunks, non-multimodal):
-	// skip the embed call entirely rather than round-trip an empty batch.
+	// Nothing to embed text-wise (only image chunks): skip the embed call
+	// entirely rather than round-trip an empty batch.
 	if len(textChunks) > 0 {
 		texts := make([]string, len(textChunks))
 		for i, ch := range textChunks {
 			texts[i] = ch.Content
 		}
-		var updated int
-		var err error
-		if mode == ModeBatch {
-			updated, err = embedBatchContext(ctx, p.db, p.provider.Batch, textChunks, texts, log, deferVectorUpdate)
-		} else {
-			updated, err = embedRealtimeContext(ctx, p.db, embedClient, textChunks, texts, log, deferVectorUpdate)
-		}
+		updated, err := embedBatchContext(ctx, p.db, p.provider.Batch, textChunks, texts, log, deferVectorUpdate)
 		if err != nil {
 			return err
 		}
@@ -375,21 +455,21 @@ func (p *Pipeline) syncVectorIndexIfNeeded(ctx context.Context, opts Options, lo
 	return nil
 }
 
-func embedVLTextContext(ctx context.Context, db *store.Store, vlClient embed.VLTextBatcher, textChunks []store.Chunk, log Logger, deferVectorUpdate bool) (int, error) {
-	log.Printf("Embedding %d text chunks via VL realtime API...", len(textChunks))
+// embedVLTextContext runs the VL realtime text batches over one pending
+// page. updated is the pass-cumulative counter so progress lines stay
+// continuous across pages; the pass-level logs live in streamPendingChunks.
+func embedVLTextContext(ctx context.Context, db *store.Store, vlClient embed.VLTextBatcher, textChunks []store.Chunk, log Logger, deferVectorUpdate bool, updated *int, total int) error {
 	texts := make([]string, len(textChunks))
 	for i, ch := range textChunks {
 		texts[i] = ch.Content
 	}
-	updated := 0
 	_, err := vlClient.EmbedTextsInBatchesContext(ctx, texts, config.DefaultVLMaxContents, 200*time.Millisecond, func(batchStart int, embeddings [][]float32) error {
-		return updateTextEmbeddings(ctx, db, textChunks, batchStart, embeddings, &updated, log, deferVectorUpdate)
+		return updateTextEmbeddings(ctx, db, textChunks, batchStart, embeddings, updated, log, deferVectorUpdate, total)
 	})
 	if err != nil {
-		return updated, fmt.Errorf("text batch: %w", err)
+		return fmt.Errorf("text batch: %w", err)
 	}
-	log.Printf("\n")
-	return updated, nil
+	return nil
 }
 
 // persistEmbeddingBatch is the single embeddings→persist path shared by all
@@ -429,39 +509,39 @@ func persistEmbeddingBatch(ctx context.Context, db *store.Store, chunks []store.
 	return nil
 }
 
-func updateTextEmbeddings(ctx context.Context, db *store.Store, chunks []store.Chunk, batchStart int, embeddings [][]float32, updated *int, log Logger, deferVectorUpdate bool) error {
+func updateTextEmbeddings(ctx context.Context, db *store.Store, chunks []store.Chunk, batchStart int, embeddings [][]float32, updated *int, log Logger, deferVectorUpdate bool, total int) error {
 	if err := persistEmbeddingBatch(ctx, db, chunks, embeddings, func(j int) int { return batchStart + j }, deferVectorUpdate, updated); err != nil {
 		return fmt.Errorf("batch update text embeddings: %w", err)
 	}
-	log.Printf("\r  text: %d/%d", *updated, len(chunks))
+	log.Printf("\r  text: %d/%d", *updated, total)
 	return nil
 }
 
-func embedVLImagesContext(ctx context.Context, db *store.Store, vlClient embed.VLImageBatcher, imageChunks []store.Chunk, log Logger, deferVectorUpdate bool) (int, error) {
-	log.Printf("Embedding %d image chunks via VL realtime API...", len(imageChunks))
+// embedVLImagesContext runs the VL realtime image batches over one pending
+// page. updated is the pass-cumulative counter so progress lines stay
+// continuous across pages; the pass-level logs live in streamPendingChunks.
+func embedVLImagesContext(ctx context.Context, db *store.Store, vlClient embed.VLImageBatcher, imageChunks []store.Chunk, log Logger, deferVectorUpdate bool, updated *int, total int) error {
 	items := make([]embed.ImageBatchItem, len(imageChunks))
 	for i, ch := range imageChunks {
 		items[i] = embed.ImageBatchItem{ImagePath: ch.ImagePath, Text: ch.Content}
 	}
-	imageUpdated := 0
 	callback := func(batchStart int, embeddings [][]float32, validIndices []int) error {
 		if err := persistEmbeddingBatch(ctx, db, imageChunks, embeddings, func(j int) int {
 			if j >= len(validIndices) {
 				return -1
 			}
 			return validIndices[j]
-		}, deferVectorUpdate, &imageUpdated); err != nil {
+		}, deferVectorUpdate, updated); err != nil {
 			return fmt.Errorf("batch update image embeddings: %w", err)
 		}
-		log.Printf("\r  images: %d/%d", imageUpdated, len(imageChunks))
+		log.Printf("\r  images: %d/%d", *updated, total)
 		return nil
 	}
 	_, err := vlClient.EmbedImagesInBatchesContext(ctx, items, config.DefaultVLMaxImages, 500*time.Millisecond, callback)
 	if err != nil {
-		return imageUpdated, fmt.Errorf("image batch: %w", err)
+		return fmt.Errorf("image batch: %w", err)
 	}
-	log.Printf("\n")
-	return imageUpdated, nil
+	return nil
 }
 
 func embedBatchContext(ctx context.Context, db *store.Store, client embed.BatchEmbedder, chunks []store.Chunk, texts []string, log Logger, deferVectorUpdate bool) (int, error) {
@@ -485,16 +565,17 @@ func embedBatchContext(ctx context.Context, db *store.Store, client embed.BatchE
 	return updated, nil
 }
 
-func embedRealtimeContext(ctx context.Context, db *store.Store, client embed.DocumentEmbedder, chunks []store.Chunk, texts []string, log Logger, deferVectorUpdate bool) (int, error) {
+// embedRealtimeContext runs the 25-chunk realtime batches over one pending
+// page. updated is the pass-cumulative counter so progress lines stay
+// continuous across pages; the pass-level logs live in streamPendingChunks.
+func embedRealtimeContext(ctx context.Context, db *store.Store, client embed.DocumentEmbedder, chunks []store.Chunk, texts []string, log Logger, deferVectorUpdate bool, updated *int, total int) error {
 	if client == nil {
-		return 0, fmt.Errorf("document embedding client is unavailable")
+		return fmt.Errorf("document embedding client is unavailable")
 	}
-	log.Printf("Using realtime API (synchronous)...\n")
 	const batch = 25
-	updated := 0
 	for i := 0; i < len(chunks); i += batch {
 		if err := ctx.Err(); err != nil {
-			return updated, err
+			return err
 		}
 		end := i + batch
 		if end > len(chunks) {
@@ -502,14 +583,14 @@ func embedRealtimeContext(ctx context.Context, db *store.Store, client embed.Doc
 		}
 		embeddings, err := client.EmbedDocumentsContext(ctx, texts[i:end])
 		if err != nil {
-			return updated, fmt.Errorf("batch %d-%d: %w", i, end, err)
+			return fmt.Errorf("batch %d-%d: %w", i, end, err)
 		}
-		if err := persistEmbeddingBatch(ctx, db, chunks, embeddings, func(j int) int { return i + j }, deferVectorUpdate, &updated); err != nil {
-			return updated, fmt.Errorf("batch update embeddings: %w", err)
+		if err := persistEmbeddingBatch(ctx, db, chunks, embeddings, func(j int) int { return i + j }, deferVectorUpdate, updated); err != nil {
+			return fmt.Errorf("batch update embeddings: %w", err)
 		}
-		log.Printf("\r  %d/%d", updated, len(chunks))
+		log.Printf("\r  %d/%d", *updated, total)
 	}
-	return updated, nil
+	return nil
 }
 
 // stdoutLogger is the production Logger backed by a writer (io.Discard in

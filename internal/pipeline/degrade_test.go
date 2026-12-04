@@ -269,8 +269,8 @@ func TestEmbedPending_MockProvider(t *testing.T) {
 	}
 	var log captureLogger
 	mock := &mockDocEmbedder{vec: []float32{0.1, 0.2}}
-	updated, err := embedRealtimeContext(context.Background(), db, mock, chunks, []string{"hello world content"}, &log, false)
-	if err != nil {
+	updated := 0
+	if err := embedRealtimeContext(context.Background(), db, mock, chunks, []string{"hello world content"}, &log, false, &updated, len(chunks)); err != nil {
 		t.Fatalf("realtime embed: %v", err)
 	}
 	if updated != 1 {
