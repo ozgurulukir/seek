@@ -83,35 +83,99 @@ func TestClaimEmbeddingProfile_MismatchEmptyIndexOverwrites(t *testing.T) {
 	}
 }
 
-func TestValidateEmbeddingProfile(t *testing.T) {
+func TestEvaluateVectorSpace(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
+	desired := testProfile("model-a", 384)
+	other := testProfile("model-b", 768)
 
-	status, err := s.ValidateEmbeddingProfile(ctx, testProfile("model-a", 384))
+	// No profile stored: the first embedding write claims the space.
+	status, err := s.EvaluateVectorSpace(ctx, desired, 0)
 	if err != nil {
-		t.Fatalf("ValidateEmbeddingProfile (no profile): %v", err)
+		t.Fatalf("EvaluateVectorSpace (no profile): %v", err)
 	}
-	if status != ProfileNoProfile {
-		t.Errorf("no-profile status = %v, want ProfileNoProfile", status)
+	if status.Kind != VectorSpaceNoProfile || status.RequiresReset() {
+		t.Errorf("no-profile kind = %v reset = %v, want VectorSpaceNoProfile/false", status.Kind, status.RequiresReset())
+	}
+	if status.Stored != nil {
+		t.Errorf("no-profile status carries a stored profile: %+v", status.Stored)
 	}
 
-	if err := s.ClaimEmbeddingProfile(ctx, testProfile("model-a", 384)); err != nil {
+	if err := s.ClaimEmbeddingProfile(ctx, desired); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
-	status, err = s.ValidateEmbeddingProfile(ctx, testProfile("model-a", 384))
+
+	// Matching profile.
+	status, err = s.EvaluateVectorSpace(ctx, desired, 0)
 	if err != nil {
-		t.Fatalf("ValidateEmbeddingProfile (match): %v", err)
+		t.Fatalf("EvaluateVectorSpace (match): %v", err)
 	}
-	if status != ProfileMatch {
-		t.Errorf("match status = %v, want ProfileMatch", status)
+	if status.Kind != VectorSpaceMatch || status.RequiresReset() {
+		t.Errorf("match kind = %v reset = %v, want VectorSpaceMatch/false", status.Kind, status.RequiresReset())
 	}
 
-	status, err = s.ValidateEmbeddingProfile(ctx, testProfile("model-b", 768))
+	// Mismatch on an empty index is adoptable without a reset, and the status
+	// carries the stored profile for remediation messages.
+	status, err = s.EvaluateVectorSpace(ctx, other, 0)
 	if err != nil {
-		t.Fatalf("ValidateEmbeddingProfile (mismatch): %v", err)
+		t.Fatalf("EvaluateVectorSpace (mismatch empty): %v", err)
 	}
-	if status != ProfileMismatch {
-		t.Errorf("mismatch status = %v, want ProfileMismatch", status)
+	if status.Kind != VectorSpaceMismatchEmpty || status.RequiresReset() {
+		t.Errorf("mismatch-empty kind = %v reset = %v, want VectorSpaceMismatchEmpty/false", status.Kind, status.RequiresReset())
+	}
+	if status.Stored == nil || status.Stored.Model != "model-a" || status.Stored.Dimensions != 384 {
+		t.Errorf("mismatch status lost the stored profile: %+v", status.Stored)
+	}
+
+	// Mismatch over embedded chunks: chunks confined to the evaluated
+	// collection keep the collection-scoped path open; every other view
+	// (store-wide, or a different collection) demands the store-wide reindex.
+	col, err := s.CreateCollection("target", CollectionTypeMarkdown, "/tmp", "**/*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	docID, err := s.UpsertDocument(col.ID, "/tmp/a.md", "a", "h1", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InsertChunk(docID, 0, "a", []float32{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	otherCol, err := s.CreateCollection("other", CollectionTypeMarkdown, "/tmp", "**/*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	status, err = s.EvaluateVectorSpace(ctx, other, col.ID)
+	if err != nil {
+		t.Fatalf("EvaluateVectorSpace (collection-scoped): %v", err)
+	}
+	if status.Kind != VectorSpaceMismatchCollection || !status.RequiresReset() {
+		t.Errorf("collection-scoped kind = %v reset = %v, want VectorSpaceMismatchCollection/true", status.Kind, status.RequiresReset())
+	}
+
+	otherDoc, err := s.UpsertDocument(otherCol.ID, "/tmp/b.md", "b", "h2", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InsertChunk(otherDoc, 0, "b", []float32{4, 5, 6}); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []struct {
+		name string
+		id   int64
+	}{
+		{"store-wide", 0},
+		{"target collection", col.ID},
+		{"other collection", otherCol.ID},
+	} {
+		status, err = s.EvaluateVectorSpace(ctx, other, scope.id)
+		if err != nil {
+			t.Fatalf("EvaluateVectorSpace (%s): %v", scope.name, err)
+		}
+		if status.Kind != VectorSpaceMismatchStore || !status.RequiresReset() {
+			t.Errorf("%s kind = %v reset = %v, want VectorSpaceMismatchStore/true", scope.name, status.Kind, status.RequiresReset())
+		}
 	}
 }
 
@@ -353,6 +417,34 @@ func TestRecoverVectorIndex_CrossValidatesManifestProfile(t *testing.T) {
 	}
 	if w := idx.Warning(); !strings.Contains(w, "reindex") {
 		t.Errorf("cross-validation warning should mention reindex, got: %q", w)
+	}
+}
+
+// TestRecoverVectorIndex_CrossValidationAllowsEmptyIndex pins the empty-index
+// exemption of the shared vector-space gate at the manifest cross-validation
+// site: with nothing embedded, a manifest/profile divergence stays silent
+// (the vector-space gate classifies it as VectorSpaceMismatchEmpty).
+func TestRecoverVectorIndex_CrossValidationAllowsEmptyIndex(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if err := s.ClaimEmbeddingProfile(ctx, testProfile("model-a", 384)); err != nil {
+		t.Fatalf("claim model-a: %v", err)
+	}
+
+	// An HNSW manifest whose fingerprint differs from the profile, over an
+	// index with no embedded chunks.
+	idx, err := newHNSWIndex(3, 16, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx.configFingerprint = testProfile("model-b", 768).ComputeFingerprint()
+	s.SetVectorIndex(idx)
+
+	if err := s.RecoverVectorIndex(ctx); err != nil {
+		t.Fatalf("RecoverVectorIndex: %v", err)
+	}
+	if w := idx.Warning(); w != "" {
+		t.Errorf("empty-index divergence surfaced a warning: %q", w)
 	}
 }
 

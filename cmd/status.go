@@ -65,7 +65,7 @@ func printVectorSummary(db *store.Store, cfg *config.AppConfig) error {
 	}
 	state := "ready"
 	if stored.Fingerprint != desired.ComputeFingerprint() {
-		state = "stale (reindex with: seek collection reindex --all --allow-vector-space-change)"
+		state = fmt.Sprintf("stale (reindex with: %s)", store.ReindexVectorSpaceCommand)
 	}
 	fmt.Printf("vectors: %s/%d, %s\n", stored.Model, stored.Dimensions, state)
 	return nil
