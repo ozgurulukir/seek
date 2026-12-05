@@ -336,6 +336,17 @@ func (p *Pipeline) streamPendingChunks(ctx context.Context, opts Options, log Lo
 	} else if p.provider.Document == nil {
 		return fmt.Errorf("text embedding client unavailable — check embedding.api_key")
 	}
+	// Fail fast on a partially configured VL provider before any page is
+	// embedded: checking only inside the loop could persist image pages and
+	// then abort on a text page (or vice versa) when the other capability is
+	// missing. The pass is resumable, but a fully up-front refusal is cheaper
+	// to reason about and matches the pre-streaming behavior.
+	if multimodal && textTotal > 0 && p.provider.VLText == nil {
+		return fmt.Errorf("multimodal text embedding capability unavailable")
+	}
+	if multimodal && imageTotal > 0 && p.provider.VLImage == nil {
+		return fmt.Errorf("multimodal image embedding capability unavailable")
+	}
 	if imageTotal > 0 && !multimodal {
 		log.Printf("  WARN: %d image chunks skipped (model %q does not support multimodal)", imageTotal, p.cfg.Config.Embedding.Model)
 		log.Printf("  To embed images, set model to a multimodal model (e.g. qwen3-vl-embedding) or set embedding.multimodal: true")
@@ -402,7 +413,11 @@ func (p *Pipeline) streamPendingChunks(ctx context.Context, opts Options, log Lo
 			break
 		}
 	}
-	log.Printf("\n")
+	// Terminate the last \r progress line; skipped when the pass printed no
+	// progress at all (non-multimodal with only image chunks, all skipped).
+	if multimodal || textTotal > 0 {
+		log.Printf("\n")
+	}
 	if multimodal {
 		log.Printf("Embedded %d/%d chunks via VL API", textUpdated+imageUpdated, textTotal+imageTotal)
 	} else if textTotal > 0 {
