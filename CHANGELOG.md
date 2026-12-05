@@ -5,6 +5,18 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **chore: audit hygiene follow-ups (2026-12-05)**: unify the `WARN:` warning
+  prefix (`seek advanced parsers` warned as lowercase `warning:`; the pipeline
+  image-skip line already emitted `WARN:`), preserve both error chains when
+  embedding-space restore or compatible-index creation fails (the secondary
+  error was chained with `%v`, invisible to `errors.Is`/`As`), extract one
+  per-file failure helper in the conversation sync loop
+  (behavior-preserving dedup of eight identical warn+record blocks), make two
+  environment-dependent tests deterministic (the `SEEK_TEST_API_KEY`
+  ambient-key skip is pinned via `t.Setenv`; the SQLite parserdef fixture now
+  uses fixed sub-second timestamps and fails loudly instead of skipping), and
+  document `$EDITOR`/`$VISUAL` for `seek config --edit` (README) plus the
+  root-only `.gitignore` limitation (docs/extractors.md).
 - **perf(pipeline): stream pending chunks in keyset pages during realtime/VL
   embedding**: the realtime and VL passes materialized every pending chunk
   with full content in one slice before embedding (~1 GB+ of chunk text at 1M

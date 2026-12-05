@@ -43,7 +43,7 @@ func (c *ParsersListCmd) Run(cfg *config.AppConfig) error {
 	collections, colErr := loadCollectionsByParser(cfg)
 	if colErr != nil {
 		// Collection lookup is best-effort — don't block the entire listing.
-		fmt.Fprintf(os.Stderr, "warning: could not read collections: %v\n", colErr)
+		fmt.Fprintf(os.Stderr, "WARN: could not read collections: %v\n", colErr)
 	}
 
 	fmt.Printf(parserRowFmt,

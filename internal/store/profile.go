@@ -593,7 +593,7 @@ func (s *Store) RestoreEmbeddingSpace(ctx context.Context, backup *EmbeddingSpac
 			}
 			replacement, replacementErr := replacementVectorIndex(s.vector(), backup.profile)
 			if replacementErr != nil {
-				return fmt.Errorf("rebuild vector index after restore: %w; create compatible index: %v", err, replacementErr)
+				return fmt.Errorf("rebuild vector index after restore: %w; create compatible index: %w", err, replacementErr)
 			}
 			s.SetVectorIndex(replacement)
 			if err := s.SyncVectorIndexContext(ctx); err != nil {

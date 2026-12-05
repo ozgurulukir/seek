@@ -351,7 +351,9 @@ incl. `vl_base_url`/`multimodal`, `rerank`, `semantic`); **document-extras**
 (`ocr`, `extractor`). Advanced-only knobs (`vector_index`, `compression`) are
 shown only via `seek config --advanced`; `seek doctor --verbose` prints the
 fully resolved config. `seek config` / `seek doctor` never rewrite your config
-file.
+file. `seek config --edit` opens the file in `$EDITOR` (falling back to
+`$VISUAL`, then the platform default; on Windows an explicit `EDITOR`/`VISUAL`
+is required).
 
 ## Built With & Attributions
 
