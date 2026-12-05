@@ -5,6 +5,8 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+## [0.6.13] - 2026-12-05
+
 - **refactor(store): resolve the vector-space gate through one shared decision**: the
   stored-vs-config embedding-profile comparison and its empty-index exemption were
   re-derived at five call sites (profile claim, vector-search fail-fast, reindex
