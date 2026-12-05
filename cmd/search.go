@@ -27,7 +27,7 @@ type SearchCmd struct {
 	Collection string `help:"Filter by collection name"`
 	Lang       string `help:"Filter code documents by programming language (e.g. go, python, typescript)"`
 	Path       string `help:"Filter by path pattern (GLOB)"`
-	Context    int    `short:"C" default:"0" help:"Number of surrounding chunks before and after to expand context"`
+	Context    int    `short:"C" default:"0" help:"Number of surrounding chunks before and after to expand context (capped at 50)"`
 	JSON       bool   `help:"Emit machine-readable JSON instead of human-formatted output"`
 
 	// Advanced surface: grouped under an "Advanced" help section via kong's

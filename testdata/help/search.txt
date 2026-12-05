@@ -18,7 +18,7 @@ Flags:
                              go, python, typescript)
       --path=STRING          Filter by path pattern (GLOB)
   -C, --context=0            Number of surrounding chunks before and after to
-                             expand context
+                             expand context (capped at 50)
       --json                 Emit machine-readable JSON instead of
                              human-formatted output
 
