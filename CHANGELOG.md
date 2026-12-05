@@ -5,6 +5,12 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(mcp): cap the context expansion radius at 50 chunks**: `seek_search`'s
+  `context` argument (and `seek search --context`) now clamps to 50
+  surrounding chunks, bounding one response's expansion to
+  limit × 101 chunk fetches. It was the last unbounded input on the MCP
+  surface — `limit` and the autocomplete max were already capped.
+
 ## [0.6.12] - 2026-11-24
 
 - **fix(store): batch HNSW result fetches and bound linear-scan memory**:
