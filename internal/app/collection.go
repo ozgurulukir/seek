@@ -331,72 +331,60 @@ func (s *CollectionService) requiredPendingEmbeddings(pending []store.Chunk) int
 }
 
 func (s *CollectionService) embeddingResetNeeded(ctx context.Context) (bool, error) {
-	status, err := s.store.ValidateEmbeddingProfile(ctx, store.ProfileFromConfig(s.cfg))
+	status, err := s.store.EvaluateVectorSpace(ctx, store.ProfileFromConfig(s.cfg), 0)
 	if err != nil {
 		return false, fmt.Errorf("validate embedding profile: %w", err)
 	}
-	if status != store.ProfileMismatch {
-		return false, nil
-	}
-	has, err := s.store.HasEmbeddedChunks(ctx)
-	if err != nil {
-		return false, fmt.Errorf("check embedded chunks: %w", err)
-	}
-	return has, nil
+	// A reset is only needed when the mismatch has embeddings to clear; an
+	// empty index lets the pipeline claim the new space on the first write.
+	return status.RequiresReset(), nil
 }
 
 // clearProfileOnMismatch validates the stored embedding profile against the
-// current config and, on a mismatch over a non-empty index, clears the profile
-// (opting into the new vector space) so the force re-embed below establishes
-// it. It returns whether the profile was cleared.
+// current config through the store's shared vector-space gate and, on a
+// mismatch over a non-empty index, clears the profile (opting into the new
+// vector space) so the force re-embed below establishes it. It returns
+// whether the profile was cleared.
 //
 // The embedding profile is store-global, so clearing it invalidates every
 // collection's embeddings. When checkOthers is true (the collection-scoped
 // path) it refuses if any OTHER collection still holds chunks in the stored
-// space — clearing would orphan them and the forced vector-index rebuild would
-// then hit a dimension mismatch. When checkOthers is false (the --all path)
-// every collection is re-embedded, so nothing is orphaned and the check is
-// unnecessary.
+// space (VectorSpaceMismatchStore) — clearing would orphan them and the
+// forced vector-index rebuild would then hit a dimension mismatch. When
+// checkOthers is false (the --all path) every collection is re-embedded, so
+// nothing is orphaned and the collection distinction is not even resolved.
 func (s *CollectionService) clearProfileOnMismatch(ctx context.Context, colID int64, name string, allowChange, checkOthers bool) (bool, error) {
-	status, err := s.store.ValidateEmbeddingProfile(ctx, store.ProfileFromConfig(s.cfg))
+	// The store-wide --all path never needs the collection distinction: both
+	// mismatch kinds end in the same reset, so it is evaluated store-wide.
+	scope := int64(0)
+	if checkOthers {
+		scope = colID
+	}
+	status, err := s.store.EvaluateVectorSpace(ctx, store.ProfileFromConfig(s.cfg), scope)
 	if err != nil {
 		return false, fmt.Errorf("validate embedding profile: %w", err)
 	}
-	if status != store.ProfileMismatch {
-		return false, nil
-	}
-	has, err := s.store.HasEmbeddedChunks(ctx)
-	if err != nil {
-		return false, fmt.Errorf("check embedded chunks: %w", err)
-	}
-	if !has {
+	if !status.RequiresReset() {
 		// An empty index carries nothing to invalidate: the pipeline's
 		// ClaimEmbeddingProfile establishes the new vector space on the first
 		// embedding write, matching the prior plan's contract.
 		return false, nil
 	}
-	if checkOthers {
-		otherHas, err := s.store.HasEmbeddedChunksExcept(ctx, colID)
-		if err != nil {
-			return false, fmt.Errorf("check embedded chunks outside collection: %w", err)
-		}
-		if otherHas {
-			return false, fmt.Errorf(
-				"%w: collection %q reindex would clear the store-wide embedding profile, but other collections still hold chunks embedded in a different vector space; use a store-wide reset: seek collection reindex --all --allow-vector-space-change",
-				store.ErrProfileMismatch, name)
-		}
+	if checkOthers && status.Kind == store.VectorSpaceMismatchStore {
+		return false, fmt.Errorf(
+			"%w: collection %q reindex would clear the store-wide embedding profile, but other collections still hold chunks embedded in a different vector space; use a store-wide reset: %s",
+			store.ErrProfileMismatch, name, store.ReindexVectorSpaceCommand)
 	}
 	if !allowChange {
 		return false, fmt.Errorf(
-			"%w: stored embeddings were built with a different vector space; re-run with --allow-vector-space-change to clear and re-embed this collection, or reindex with: seek collection reindex --all --allow-vector-space-change",
-			store.ErrProfileMismatch)
+			"%w: stored embeddings were built with a different vector space; re-run with --allow-vector-space-change to clear and re-embed this collection, or reindex with: %s",
+			store.ErrProfileMismatch, store.ReindexVectorSpaceCommand)
 	}
 	// Clear every old embedding before the force re-embed below establishes the
 	// new vector space. The profile is store-global, so retaining embeddings in
 	// other collections would allow old and new vector spaces to be mixed if a
 	// later collection failed.
-	desiredProfile := store.ProfileFromConfig(s.cfg)
-	if err := s.store.ResetEmbeddingSpaceForProfile(ctx, desiredProfile); err != nil {
+	if err := s.store.ResetEmbeddingSpaceForProfile(ctx, status.Desired); err != nil {
 		return false, fmt.Errorf("reset embedding space: %w", err)
 	}
 	return true, nil

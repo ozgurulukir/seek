@@ -5,6 +5,13 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **refactor(store): resolve the vector-space gate through one shared decision**: the
+  stored-vs-config embedding-profile comparison and its empty-index exemption were
+  re-derived at five call sites (profile claim, vector-search fail-fast, reindex
+  reset/clear guard, HNSW manifest cross-validation); they now all branch on a single
+  `EvaluateVectorSpace` decision. Behavior is unchanged — including every refusal
+  message — and the remediation command is pinned by one shared constant used by
+  `seek status` and `seek doctor` too.
 - **chore: audit hygiene follow-ups (2026-12-05)**: unify the `WARN:` warning
   prefix (`seek advanced parsers` warned as lowercase `warning:`; the pipeline
   image-skip line already emitted `WARN:`), preserve both error chains when

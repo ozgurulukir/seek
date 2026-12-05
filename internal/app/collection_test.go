@@ -442,6 +442,58 @@ func TestReindexProfileMatchDoesNotClear(t *testing.T) {
 	}
 }
 
+// TestReindexMismatchEmptyIndexAdoptsWithoutReset pins the empty-index
+// exemption of the vector-space gate at the reindex surface: when the stored
+// profile mismatches the current config but no chunk carries an embedding
+// (VectorSpaceMismatchEmpty), the reindex proceeds without clearing anything,
+// reports no vector-space change, and the stale profile simply stays until the
+// pipeline's ClaimEmbeddingProfile establishes the new space on the first
+// embedding write.
+func TestReindexMismatchEmptyIndexAdoptsWithoutReset(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "note.md"), []byte("# Hello\n\nSome body."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := indexCfg(t, "model-b", 768)
+	rt, err := Open(cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer rt.Close()
+
+	if _, err := rt.Store.CreateCollection("notes", store.CollectionTypeMarkdown, dir, "**/*.md"); err != nil {
+		t.Fatal(err)
+	}
+	// A prior index claimed a different vector space but never embedded a
+	// chunk, so the mismatch is over an empty index.
+	old := store.EmbeddingProfile{
+		ProviderKind:  "local",
+		Model:         "model-a",
+		Dimensions:    384,
+		Normalization: store.EmbeddingNormalizationVersion,
+	}
+	if err := rt.Store.ClaimEmbeddingProfile(context.Background(), old); err != nil {
+		t.Fatalf("claim old profile: %v", err)
+	}
+
+	svc := NewCollectionService(rt)
+	discard := pipeline.NewStdoutLogger(io.Discard)
+	res, err := svc.Reindex(context.Background(), "notes", ReindexOptions{}, discard)
+	if err != nil {
+		t.Fatalf("reindex over an empty index must adopt the new space: %v", err)
+	}
+	if res.VectorSpaceChanged {
+		t.Error("VectorSpaceChanged = true without a reset")
+	}
+	stored, err := rt.Store.GetEmbeddingProfile(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored == nil || stored.Model != "model-a" || stored.Dimensions != 384 {
+		t.Errorf("empty-index reindex disturbed the stored profile: %+v", stored)
+	}
+}
+
 func TestReindexNoProfileSkipsValidation(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "note.md"), []byte("# Hello"), 0o644); err != nil {

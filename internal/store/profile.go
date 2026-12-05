@@ -43,18 +43,58 @@ const EmbeddingNormalizationVersion = "v1"
 // match the profile derived from the current config.
 var ErrProfileMismatch = errors.New("embedding profile mismatch")
 
-// ProfileStatus is the result of validating a desired profile against the
-// stored one.
-type ProfileStatus int
+// ReindexVectorSpaceCommand is the canonical remediation for a mismatch
+// against an established vector space: only a store-wide reindex rebuilds
+// every collection in the new space, so every gate error, the manifest
+// cross-validation warning, and the status/doctor reports point here.
+const ReindexVectorSpaceCommand = "seek collection reindex --all --allow-vector-space-change"
+
+// VectorSpaceKind is the resolved decision of the embedding-profile gate: the
+// stored-vs-desired fingerprint comparison combined with index occupancy.
+// Every caller (vector-search fail-fast, first-embedding claim, reindex
+// reset/clear, manifest cross-validation) branches on this one table instead
+// of re-deriving the comparison from raw queries — deriving it once is the
+// point, because a wrong derivation silently mixes vector spaces.
+type VectorSpaceKind int
 
 const (
-	// ProfileNoProfile means no profile is stored yet.
-	ProfileNoProfile ProfileStatus = iota
-	// ProfileMatch means the stored profile matches the desired one.
-	ProfileMatch
-	// ProfileMismatch means a profile is stored but differs from the desired one.
-	ProfileMismatch
+	// VectorSpaceNoProfile means no profile is stored; the first embedding
+	// write claims the desired space.
+	VectorSpaceNoProfile VectorSpaceKind = iota
+	// VectorSpaceMatch means the stored profile equals the desired one.
+	VectorSpaceMatch
+	// VectorSpaceMismatchEmpty means the stored profile differs but no chunk
+	// carries an embedding, so adopting the desired space clears nothing.
+	VectorSpaceMismatchEmpty
+	// VectorSpaceMismatchCollection means the stored profile differs over
+	// embedded chunks that all belong to the evaluated collection; a
+	// collection-scoped reindex with --allow-vector-space-change can adopt
+	// the desired space without orphaning data elsewhere.
+	VectorSpaceMismatchCollection
+	// VectorSpaceMismatchStore means the stored profile differs over embedded
+	// chunks beyond the evaluated collection — or the gate was evaluated
+	// without a collection scope — so only the store-wide reindex
+	// (ReindexVectorSpaceCommand) may adopt the desired space.
+	VectorSpaceMismatchStore
 )
+
+// VectorSpaceStatus is the outcome of evaluating the embedding-profile gate
+// for a desired profile: the resolved kind plus both profiles so callers can
+// remediate without re-querying.
+type VectorSpaceStatus struct {
+	Kind VectorSpaceKind
+	// Stored is the persisted profile; nil when Kind == VectorSpaceNoProfile.
+	Stored  *EmbeddingProfile
+	Desired EmbeddingProfile
+}
+
+// RequiresReset reports whether adopting the desired space requires clearing
+// stored embeddings first: a mismatch over embedded chunks, scoped to the
+// evaluated collection or store-wide. Search and embedding claims refuse
+// until a reindex resolves it; the reindex paths consult it before resetting.
+func (st VectorSpaceStatus) RequiresReset() bool {
+	return st.Kind == VectorSpaceMismatchCollection || st.Kind == VectorSpaceMismatchStore
+}
 
 // ProfileFromConfig derives the embedding profile for the current config. The
 // provider kind comes from the embed capability contract; the task prefixes
@@ -118,21 +158,61 @@ func (s *Store) GetEmbeddingProfile(ctx context.Context) (*EmbeddingProfile, err
 	return &p, nil
 }
 
-// ValidateEmbeddingProfile compares the desired profile against the stored
-// one. It returns ProfileNoProfile when none is stored, ProfileMatch when the
-// fingerprints agree, and ProfileMismatch otherwise.
-func (s *Store) ValidateEmbeddingProfile(ctx context.Context, desired EmbeddingProfile) (ProfileStatus, error) {
+// EvaluateVectorSpace resolves the embedding-profile gate for desired against
+// the stored profile and index occupancy. With collectionID > 0 a mismatch
+// over embedded chunks distinguishes VectorSpaceMismatchCollection (every
+// embedded chunk belongs to that collection) from VectorSpaceMismatchStore
+// (embedded chunks exist elsewhere); collectionID == 0 evaluates the
+// store-wide view where any embedded chunk yields VectorSpaceMismatchStore.
+// The queries run in cheapest-first order and only when the decision needs
+// them: profile first, then occupancy.
+func (s *Store) EvaluateVectorSpace(ctx context.Context, desired EmbeddingProfile, collectionID int64) (VectorSpaceStatus, error) {
 	stored, err := s.GetEmbeddingProfile(ctx)
 	if err != nil {
-		return ProfileNoProfile, err
+		return VectorSpaceStatus{}, err
 	}
+	status := VectorSpaceStatus{Desired: desired}
 	if stored == nil {
-		return ProfileNoProfile, nil
+		status.Kind = VectorSpaceNoProfile
+		return status, nil
 	}
+	status.Stored = stored
 	if stored.Fingerprint == desired.ComputeFingerprint() {
-		return ProfileMatch, nil
+		status.Kind = VectorSpaceMatch
+		return status, nil
 	}
-	return ProfileMismatch, nil
+	kind, err := s.resolveMismatchScope(ctx, collectionID)
+	if err != nil {
+		return VectorSpaceStatus{}, err
+	}
+	status.Kind = kind
+	return status, nil
+}
+
+// resolveMismatchScope classifies a known fingerprint mismatch by index
+// occupancy: an empty index may adopt any space for free, embedded chunks
+// beyond the evaluated collection (or evaluated without one) demand the
+// store-wide reindex, and chunks confined to the evaluated collection keep
+// the collection-scoped path open.
+func (s *Store) resolveMismatchScope(ctx context.Context, collectionID int64) (VectorSpaceKind, error) {
+	has, err := s.HasEmbeddedChunks(ctx)
+	if err != nil {
+		return VectorSpaceNoProfile, err
+	}
+	if !has {
+		return VectorSpaceMismatchEmpty, nil
+	}
+	if collectionID <= 0 {
+		return VectorSpaceMismatchStore, nil
+	}
+	otherHas, err := s.HasEmbeddedChunksExcept(ctx, collectionID)
+	if err != nil {
+		return VectorSpaceNoProfile, err
+	}
+	if otherHas {
+		return VectorSpaceMismatchStore, nil
+	}
+	return VectorSpaceMismatchCollection, nil
 }
 
 // SetDesiredEmbeddingProfile records the embedding profile derived from the
@@ -173,24 +253,21 @@ func (s *Store) ClaimEmbeddingProfile(ctx context.Context, desired EmbeddingProf
 	if rows > 0 {
 		return nil
 	}
-	// A profile already exists. It must match, or the index must be empty so a
-	// config change may establish a new vector space.
-	stored, err := s.GetEmbeddingProfile(ctx)
+	// A profile already exists. Resolve the shared vector-space gate: a match
+	// is a no-op, an empty index may adopt the new space by overwriting the
+	// profile, and a mismatch over embedded chunks fails fast.
+	status, err := s.EvaluateVectorSpace(ctx, desired, 0)
 	if err != nil {
 		return err
 	}
-	if stored != nil && stored.Fingerprint == desired.Fingerprint {
-		return nil
-	}
-	has, err := s.HasEmbeddedChunks(ctx)
-	if err != nil {
-		return err
-	}
-	if !has {
+	if status.Kind == VectorSpaceMismatchEmpty {
 		return s.overwriteEmbeddingProfile(ctx, desired)
 	}
-	return fmt.Errorf("%w: stored %s != desired %s; reindex with: seek collection reindex --all --allow-vector-space-change",
-		ErrProfileMismatch, profileLabel(stored), profileLabel(&desired))
+	if !status.RequiresReset() {
+		return nil
+	}
+	return fmt.Errorf("%w: stored %s != desired %s; reindex with: %s",
+		ErrProfileMismatch, profileLabel(status.Stored), profileLabel(&desired), ReindexVectorSpaceCommand)
 }
 
 // overwriteEmbeddingProfile replaces the stored profile. It is only called on
@@ -215,22 +292,15 @@ func (s *Store) validateVectorProfile(ctx context.Context) error {
 	if s.desiredProfile == nil {
 		return nil
 	}
-	stored, err := s.GetEmbeddingProfile(ctx)
+	status, err := s.EvaluateVectorSpace(ctx, *s.desiredProfile, 0)
 	if err != nil {
 		return err
 	}
-	if stored == nil || stored.Fingerprint == s.desiredProfile.ComputeFingerprint() {
+	if !status.RequiresReset() {
 		return nil
 	}
-	has, err := s.HasEmbeddedChunks(ctx)
-	if err != nil {
-		return err
-	}
-	if !has {
-		return nil
-	}
-	return fmt.Errorf("%w: index was built with %s but config now wants %s; reindex with: seek collection reindex --all --allow-vector-space-change",
-		ErrProfileMismatch, profileLabel(stored), profileLabel(s.desiredProfile))
+	return fmt.Errorf("%w: index was built with %s but config now wants %s; reindex with: %s",
+		ErrProfileMismatch, profileLabel(status.Stored), profileLabel(&status.Desired), ReindexVectorSpaceCommand)
 }
 
 // ClearEmbeddingProfile removes the stored profile. It never deletes chunk

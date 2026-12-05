@@ -179,14 +179,17 @@ func (s *Store) crossValidateManifestProfile(ctx context.Context, metadata Vecto
 	if stored == nil || stored.Fingerprint == fp {
 		return nil
 	}
-	has, err := s.HasEmbeddedChunks(ctx)
+	// The manifest diverges from the profile. Apply the same vector-space gate
+	// as search and embedding writes: an empty index is allowed to diverge
+	// (nothing to invalidate); embedded chunks surface a reindex warning.
+	kind, err := s.resolveMismatchScope(ctx, 0)
 	if err != nil {
 		return err
 	}
-	if !has {
+	if kind == VectorSpaceMismatchEmpty {
 		return nil
 	}
-	metadata.SetWarning(fmt.Sprintf("vector index fingerprint does not match embedding profile %s; reindex with: seek collection reindex --all --allow-vector-space-change", profileLabel(stored)))
+	metadata.SetWarning(fmt.Sprintf("vector index fingerprint does not match embedding profile %s; reindex with: %s", profileLabel(stored), ReindexVectorSpaceCommand))
 	return nil
 }
 
