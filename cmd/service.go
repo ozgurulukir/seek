@@ -110,6 +110,26 @@ func validateServiceUnitPath(bin string) error {
 	return nil
 }
 
+// validateServiceLogPath extends the binary rules to the log file the unit
+// templates interpolate. The path lands verbatim inside launchd plist
+// <string> elements, where & < > would produce invalid XML, and inside
+// systemd StandardOutput/StandardError append: values, which have no
+// portable escape vocabulary — so those characters are rejected rather than
+// escaped, like the binary checks. The path is derived from the user's home
+// directory, guarding the same hostile-HOME surface. Windows is intentionally
+// untouched: the scheduled task embeds only the binary, never the log path.
+func validateServiceLogPath(path string) error {
+	if err := validateServiceBinaryPath(path); err != nil {
+		return err
+	}
+	if i := strings.IndexFunc(path, func(r rune) bool {
+		return r == '"' || r == '&' || r == '<' || r == '>'
+	}); i >= 0 {
+		return fmt.Errorf("invalid service log path %q: contains %q", path, rune(path[i]))
+	}
+	return nil
+}
+
 // windowsTaskAction renders the schtasks /TR action string for the sync
 // task. Task Scheduler launches the action via CreateProcess, not cmd.exe,
 // so a properly escaped argv is correct — routing through `cmd.exe /c` would
@@ -246,6 +266,9 @@ func startLinuxService(bin string, interval int) error {
 	if err := validateServiceUnitPath(bin); err != nil {
 		return fmt.Errorf("invalid service binary path: %w", err)
 	}
+	if err := validateServiceLogPath(logPath()); err != nil {
+		return fmt.Errorf("invalid service log path: %w", err)
+	}
 	dir := systemdDir()
 	if err := os.MkdirAll(dir, config.DefaultDirPerms); err != nil {
 		return fmt.Errorf("create systemd user dir: %w", err)
@@ -301,8 +324,13 @@ func startDarwinService(bin string, interval int) error {
 	if err := validateServiceUnitPath(bin); err != nil {
 		return fmt.Errorf("invalid service binary path: %w", err)
 	}
+	if err := validateServiceLogPath(logPath()); err != nil {
+		return fmt.Errorf("invalid service log path: %w", err)
+	}
 	path := plistPath()
-	_ = os.MkdirAll(filepath.Dir(path), config.DefaultDirPerms)
+	if err := os.MkdirAll(filepath.Dir(path), config.DefaultDirPerms); err != nil {
+		return fmt.Errorf("create plist dir: %w", err)
+	}
 
 	f, err := os.Create(path)
 	if err != nil {

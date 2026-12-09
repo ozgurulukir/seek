@@ -219,3 +219,39 @@ func TestValidateServiceUnitPath(t *testing.T) {
 		t.Fatal("control characters should still be rejected")
 	}
 }
+
+func TestValidateServiceLogPath(t *testing.T) {
+	valid := []string{
+		filepath.Join("/home/user", ".cache", "seek", "service.log"),
+		"/home/user with space/.cache/seek/service.log",
+	}
+	for _, path := range valid {
+		if err := validateServiceLogPath(path); err != nil {
+			t.Errorf("validateServiceLogPath(%q) = %v, want nil", path, err)
+		}
+	}
+	invalid := []struct {
+		path string
+		want string
+	}{
+		{"/home/u/.cache/seek/serv\x00ice.log", "control"},
+		{"/home/u/.cache/seek/service\n.log", "control"},
+		{"/home/u/.cache/seek/service\r.log", "control"},
+		{"/home/u/.cache/seek/service\t.log", "control"},
+		{"/home/u/.cache/seek/service\x7f.log", "control"},
+		{`/home/u/.cache/seek/service".log`, `'"'`},
+		{"/home/u/.cache/seek/serv&ice.log", "&"},
+		{"/home/u/.cache/seek/serv<ice.log", "<"},
+		{"/home/u/.cache/seek/serv>ice.log", ">"},
+	}
+	for _, tt := range invalid {
+		err := validateServiceLogPath(tt.path)
+		if err == nil {
+			t.Errorf("validateServiceLogPath(%q) = nil, want error", tt.path)
+			continue
+		}
+		if !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("validateServiceLogPath(%q) = %q, want it to mention %q", tt.path, err, tt.want)
+		}
+	}
+}
