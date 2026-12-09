@@ -448,3 +448,33 @@ func TestParseClaudeFileWithImagesContext_ReportsSaveFailure(t *testing.T) {
 		t.Fatalf("issues = %v, want one save-image drop", issues)
 	}
 }
+
+func TestParseClaudeFileWithImagesContext_ReportsNonInlineSource(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	// An image block whose source is a URL is an intended image the parser
+	// never fetches: like the codex parser's non-data-URI image, it surfaces
+	// as a drop issue instead of being skipped silently. A block with no
+	// source at all carries nothing to report and stays silent.
+	lines := []string{
+		claudeImageLine(t, "url", ""),
+		`{"type":"user","message":{"role":"user","content":[{"type":"image"}]}}`,
+	}
+	path := writeTempFile(t, strings.Join(lines, "\n"))
+
+	_, images, issues, err := ParseClaudeFileWithImagesContext(context.Background(), path, 0, "conv1234")
+	if err != nil {
+		t.Fatalf("ParseClaudeFileWithImagesContext: %v", err)
+	}
+	if len(images) != 0 {
+		t.Fatalf("expected 0 images, got %d", len(images))
+	}
+	if len(issues) != 1 {
+		t.Fatalf("expected 1 drop issue, got %d", len(issues))
+	}
+	if want := `line 1: image source "url" is not inline base64`; !strings.Contains(issues[0].Err.Error(), want) {
+		t.Errorf("issue = %v, want %q", issues[0].Err, want)
+	}
+}

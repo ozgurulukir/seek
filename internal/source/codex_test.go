@@ -501,29 +501,43 @@ func TestParseCodexFileWithImagesContext_ReportsURIDrops(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 
-	// An input_image pointing at a remote URL is an intended image the
-	// parser cannot materialize: it must surface as a drop issue, and the
-	// line number must point at the offending JSONL line.
-	lines := []string{
-		`{"type":"session_meta","payload":{"id":"sess-drop"}}`,
-		`{"type":"response_item","payload":{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/pic.png"}]}}`,
+	// Each input_image is an intended image the parser cannot materialize: it
+	// must surface as a drop issue naming the reason, and the line number
+	// must point at the offending JSONL line. A remote URL is not a malformed
+	// data URI and is reported as such: unlike a decode failure it is not
+	// something a later re-parse could fix.
+	tests := []struct {
+		name   string
+		url    string
+		reason string
+	}{
+		{"remote url", "https://example.com/pic.png", "image URL is not an inline data URI"},
+		{"malformed data uri", "data:image/png;base64,!!!not-base64!!!", "undecodable image data URI"},
 	}
-	path := writeTempFile(t, strings.Join(lines, "\n"))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lines := []string{
+				`{"type":"session_meta","payload":{"id":"sess-drop"}}`,
+				`{"type":"response_item","payload":{"role":"user","content":[{"type":"input_image","image_url":"` + tt.url + `"}]}}`,
+			}
+			path := writeTempFile(t, strings.Join(lines, "\n"))
 
-	_, _, images, issues, err := ParseCodexFileWithImagesContext(context.Background(), path, 0)
-	if err != nil {
-		t.Fatalf("ParseCodexFileWithImagesContext: %v", err)
-	}
-	if len(images) != 0 {
-		t.Fatalf("expected 0 images, got %d", len(images))
-	}
-	if len(issues) != 1 {
-		t.Fatalf("expected 1 drop issue, got %d", len(issues))
-	}
-	if issues[0].Path != path {
-		t.Errorf("issue path = %q, want the transcript path", issues[0].Path)
-	}
-	if !strings.Contains(issues[0].Err.Error(), "line 2") || !strings.Contains(issues[0].Err.Error(), "unparseable image data URI") {
-		t.Errorf("issue = %v, want the line number and the unparseable-URI reason", issues[0].Err)
+			_, _, images, issues, err := ParseCodexFileWithImagesContext(context.Background(), path, 0)
+			if err != nil {
+				t.Fatalf("ParseCodexFileWithImagesContext: %v", err)
+			}
+			if len(images) != 0 {
+				t.Fatalf("expected 0 images, got %d", len(images))
+			}
+			if len(issues) != 1 {
+				t.Fatalf("expected 1 drop issue, got %d", len(issues))
+			}
+			if issues[0].Path != path {
+				t.Errorf("issue path = %q, want the transcript path", issues[0].Path)
+			}
+			if !strings.Contains(issues[0].Err.Error(), "line 2") || !strings.Contains(issues[0].Err.Error(), tt.reason) {
+				t.Errorf("issue = %v, want the line number and %q", issues[0].Err, tt.reason)
+			}
+		})
 	}
 }

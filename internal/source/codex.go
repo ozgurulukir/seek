@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -210,9 +211,14 @@ func extractCodexImages(sessionID string, contentBlocks []codexContentBlock, tex
 		// Parse data URI: "data:image/png;base64,iVBORw0K..."
 		mediaType, decoded, ok := parseDataURI(c.ImageURL)
 		if !ok {
-			issues = append(issues, ScanIssue{
-				Err: fmt.Errorf("unparseable image data URI"),
-			})
+			// A URL seek would have to download is not a malformed data URI:
+			// name it as such, because unlike a decode failure it is not
+			// something a later re-parse can fix.
+			reason := "undecodable image data URI"
+			if !strings.HasPrefix(c.ImageURL, "data:") {
+				reason = "image URL is not an inline data URI"
+			}
+			issues = append(issues, ScanIssue{Err: errors.New(reason)})
 			continue
 		}
 

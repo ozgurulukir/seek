@@ -175,11 +175,11 @@ func ParseClaudeFileWithImagesContext(ctx context.Context, path string, fromLine
 //   - User messages: {type: RoleUser, message: {role: RoleUser, content: [{type: "image", source: {type: "base64", media_type: "...", data: "..."}}]}}
 //   - Assistant messages: {type: RoleAssistant, message: [{type: "image", source: {type: "base64", media_type: "...", data: "..."}}]}
 //
-// extractClaudeImages extracts images from a single JSONL line. Blocks that
-// were clearly intended as images but cannot be materialized (undecodable
-// base64, unsavable file) come back as ScanIssues so the caller can report
-// the partial loss; unparseable lines and non-image blocks are filtered
-// silently, matching the line-level tolerance.
+// Blocks that were clearly intended as images but cannot be materialized
+// (undecodable base64, unsavable file, a source that is not inline base64)
+// come back as ScanIssues so the caller can report the partial loss;
+// unparseable lines and non-image blocks are filtered silently, matching the
+// line-level tolerance.
 func extractClaudeImages(path, line string, lineNum int, convID string, imgIdx *int) ([]ConversationImage, []ScanIssue) {
 	var raw struct {
 		Type    string          `json:"type"`
@@ -236,7 +236,23 @@ func extractClaudeImages(path, line string, lineNum int, convID string, imgIdx *
 		if err := json.Unmarshal(block, &b); err != nil {
 			continue
 		}
-		if b.Type != "image" || b.Source.Type != "base64" || b.Source.Data == "" {
+		if b.Type != "image" {
+			continue
+		}
+		if b.Source.Type != "base64" {
+			// A typed source seek cannot read (a URL, a file id) is an image
+			// the transcript meant to carry; report it like a failed decode
+			// rather than skipping it silently. The codex parser reports the
+			// equivalent case, an input_image that is not a data URI.
+			if b.Source.Type != "" {
+				issues = append(issues, ScanIssue{
+					Path: path,
+					Err:  fmt.Errorf("line %d: image source %q is not inline base64", lineNum, b.Source.Type),
+				})
+			}
+			continue
+		}
+		if b.Source.Data == "" {
 			continue
 		}
 
