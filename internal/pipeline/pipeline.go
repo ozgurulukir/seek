@@ -265,14 +265,21 @@ func (p *Pipeline) embedPendingContext(ctx context.Context, opts Options, log Lo
 		if p.provider.Document == nil {
 			return fmt.Errorf("text embedding client unavailable — check embedding.api_key")
 		}
-		return p.embedBatchPending(ctx, textChunks, imageChunks, log, deferVectorUpdate)
+		if err := p.embedBatchPending(ctx, textChunks, imageChunks, log, deferVectorUpdate); err != nil {
+			return err
+		}
+		// A deferred update persists vectors without touching the graph, and
+		// a later incremental sync never repairs IDs that are already in it —
+		// so the pass must publish here exactly like the realtime path:
+		// full rebuild under force, incremental top-up otherwise.
+		return p.syncVectorIndexIfNeeded(ctx, opts, log)
 	}
 
 	// Realtime/VL passes stream the pending set in keyset pages of
 	// batchPendingPage chunks instead of materializing every pending chunk
-	// with full content in one slice (audit 2026-12-05 P1: ~1 GB+ of chunk
-	// text at 1M pending chunks). The COUNT mirrors the fetch predicate, so
-	// the upfront totals stay exact.
+	// with full content in one slice (~1 GB+ of chunk text at 1M pending
+	// chunks). The COUNT mirrors the fetch predicate, so the upfront totals
+	// stay exact.
 	total, images, err := p.db.CountChunksWithoutEmbeddingContext(ctx, opts.CollectionID, store.CollectionType(opts.Type), opts.Force)
 	if err != nil {
 		return fmt.Errorf("count pending chunks: %w", err)
