@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"encoding/xml"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -14,10 +16,12 @@ import (
 // schtasks. These tests confine every writer to a temp HOME (all path
 // helpers derive from os.UserHomeDir) and put fake control executables on
 // PATH, so the platform-mutating code paths run end to end without touching
-// the host. Everything is guarded to linux: that is the only platform where
-// these names cannot resolve to a real system tool (windows-latest CI
-// carries a real schtasks.exe), and none of the stubbed invocations depend
-// on host-specific behavior.
+// the host. Everything is guarded to linux: the stubs are extensionless
+// #!/bin/sh scripts resolved through PATH, and Windows only resolves
+// executables by PATHEXT extension — an extensionless `schtasks` stub cannot
+// shadow the real schtasks.exe there, so the test would drive the host's
+// Task Scheduler. On linux the prepended PATH entry always wins, and
+// stubBinDir fails the test if it does not.
 
 func requiresLinux(t *testing.T) {
 	t.Helper()
@@ -41,6 +45,13 @@ func stubBinDir(t *testing.T, names ...string) string {
 		}
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Refuse to run against a real system tool: every lookup the commands
+	// make must resolve to the stub just written.
+	for _, name := range names {
+		if got, err := exec.LookPath(name); err != nil || got != filepath.Join(dir, name) {
+			t.Fatalf("%s resolves to %q (%v), want the stub in %s", name, got, err, dir)
+		}
+	}
 	return dir
 }
 
@@ -97,6 +108,8 @@ func captureStdout(t *testing.T, run func()) string {
 	}
 	old := os.Stdout
 	os.Stdout = w
+	// run may fail the test mid-way, so restore through Cleanup as well.
+	t.Cleanup(func() { os.Stdout = old })
 	run()
 	w.Close()
 	os.Stdout = old
@@ -171,6 +184,30 @@ func TestStartDarwinServiceInstallsPlistAndBootstraps(t *testing.T) {
 	calls := readCalls(t, stubs, "launchctl")
 	if len(calls) != 2 || calls[0] != wantBootout || calls[1] != wantBootstrap {
 		t.Errorf("launchctl calls = %v, want %q then %q", calls, wantBootout, wantBootstrap)
+	}
+}
+
+// TestStartDarwinServiceEscapesPlistStrings treats the plist as a document
+// rather than text: a binary path with XML specials must still parse, and
+// the command must come back exactly as rendered.
+func TestStartDarwinServiceEscapesPlistStrings(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubBinDir(t, "launchctl")
+	bin := filepath.Join(t.TempDir(), "R&D <seek>")
+
+	if err := startDarwinService(bin, 900); err != nil {
+		t.Fatalf("startDarwinService: %v", err)
+	}
+
+	var plist struct {
+		Strings []string `xml:"dict>array>string"`
+	}
+	if err := xml.Unmarshal([]byte(readFileForTest(t, plistPath())), &plist); err != nil {
+		t.Fatalf("parse plist: %v", err)
+	}
+	if len(plist.Strings) != 3 || plist.Strings[2] != "'"+bin+"' sync" {
+		t.Fatalf("ProgramArguments = %q, want the shell-quoted binary", plist.Strings)
 	}
 }
 
