@@ -137,6 +137,31 @@ func TestCountChunksWithoutEmbedding_CountsImageChunks(t *testing.T) {
 	}
 }
 
+// TestCountChunksWithoutEmbedding_TreatsLegacyNullTypeAsText pins the
+// equivalence between the count and the fetch for rows written before
+// chunk_type existed: both must classify NULL as text, never as image.
+func TestCountChunksWithoutEmbedding_TreatsLegacyNullTypeAsText(t *testing.T) {
+	s := newTestStore(t)
+	seedPendingChunks(t, s, 1)
+	if _, err := s.db.Exec(`UPDATE chunks SET chunk_type = NULL`); err != nil {
+		t.Fatalf("null out chunk_type: %v", err)
+	}
+	total, images, err := s.CountChunksWithoutEmbeddingContext(context.Background(), 0, "", false)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if total != 1 || images != 0 {
+		t.Fatalf("legacy row counted as (%d, %d), want (1, 0)", total, images)
+	}
+	page, err := s.GetChunksWithoutEmbeddingPageContext(context.Background(), 0, "", 0, 5, false)
+	if err != nil {
+		t.Fatalf("page fetch: %v", err)
+	}
+	if len(page) != 1 || page[0].ChunkType != ChunkTypeText {
+		t.Fatalf("fetch classified legacy row as (%d chunks, type %v), want 1 text chunk", len(page), page[0].ChunkType)
+	}
+}
+
 func TestGetChunksWithoutEmbeddingPage_RejectsNonPositiveLimit(t *testing.T) {
 	s := newTestStore(t)
 	seedPendingChunks(t, s, 1)
