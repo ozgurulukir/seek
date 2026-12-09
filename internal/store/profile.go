@@ -58,9 +58,14 @@ const ReindexVectorSpaceCommand = "seek collection reindex --all --allow-vector-
 type VectorSpaceKind int
 
 const (
+	// VectorSpaceUnknown is the zero kind, observed only when the gate could
+	// not be evaluated (an error path); no caller may act on it. Giving the
+	// zero its own name keeps an err-ignoring caller from misreading the
+	// status as the claimable no-profile state.
+	VectorSpaceUnknown VectorSpaceKind = iota
 	// VectorSpaceNoProfile means no profile is stored; the first embedding
 	// write claims the desired space.
-	VectorSpaceNoProfile VectorSpaceKind = iota
+	VectorSpaceNoProfile
 	// VectorSpaceMatch means the stored profile equals the desired one.
 	VectorSpaceMatch
 	// VectorSpaceMismatchEmpty means the stored profile differs but no chunk
@@ -197,7 +202,7 @@ func (s *Store) EvaluateVectorSpace(ctx context.Context, desired EmbeddingProfil
 func (s *Store) resolveMismatchScope(ctx context.Context, collectionID int64) (VectorSpaceKind, error) {
 	has, err := s.HasEmbeddedChunks(ctx)
 	if err != nil {
-		return VectorSpaceNoProfile, err
+		return VectorSpaceUnknown, err
 	}
 	if !has {
 		return VectorSpaceMismatchEmpty, nil
@@ -207,7 +212,7 @@ func (s *Store) resolveMismatchScope(ctx context.Context, collectionID int64) (V
 	}
 	otherHas, err := s.HasEmbeddedChunksExcept(ctx, collectionID)
 	if err != nil {
-		return VectorSpaceNoProfile, err
+		return VectorSpaceUnknown, err
 	}
 	if otherHas {
 		return VectorSpaceMismatchStore, nil
