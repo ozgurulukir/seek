@@ -352,13 +352,13 @@ func (s *Store) UpdateChunkEmbeddingsBatchContext(ctx context.Context, updates [
 // GetChunksWithoutEmbeddingContext returns chunks that don't have embeddings yet.
 // If force is true, returns all chunks.
 func (s *Store) GetChunksWithoutEmbeddingContext(ctx context.Context, force bool) ([]Chunk, error) {
-	return s.getChunksWithoutEmbeddingContext(ctx, force, "", false)
+	return s.fetchChunksWithoutEmbeddingContext(ctx, force, pendingChunkScope{})
 }
 
 // GetChunksWithoutEmbeddingForCollectionTypeContext returns chunks from collections
 // of typ whose embeddings are missing (or all chunks when force is true).
 func (s *Store) GetChunksWithoutEmbeddingForCollectionTypeContext(ctx context.Context, typ CollectionType, force bool) ([]Chunk, error) {
-	return s.getChunksWithoutEmbeddingContext(ctx, force, typ, true)
+	return s.fetchChunksWithoutEmbeddingContext(ctx, force, pendingChunkScope{typ: typ})
 }
 
 // GetChunksWithoutEmbeddingForCollectionContext returns pending chunks for
@@ -366,39 +366,7 @@ func (s *Store) GetChunksWithoutEmbeddingForCollectionTypeContext(ctx context.Co
 // multiple collections may share a type, while sync(collection) must not
 // embed another collection's pending work.
 func (s *Store) GetChunksWithoutEmbeddingForCollectionContext(ctx context.Context, collectionID int64, force bool) ([]Chunk, error) {
-	query := `SELECT chunks.id, chunks.document_id, chunks.seq, chunks.content, chunks.content_zstd,
-		COALESCE(chunks.chunk_type, ?), COALESCE(chunks.image_path, '')
-		FROM chunks JOIN documents d ON d.id = chunks.document_id
-		WHERE d.collection_id = ?`
-	args := []interface{}{ChunkTypeText, collectionID}
-	if !force {
-		query += " AND chunks.embedding IS NULL"
-	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var chunks []Chunk
-	for rows.Next() {
-		var c Chunk
-		var contentZstd []byte
-		if err := rows.Scan(&c.ID, &c.DocumentID, &c.Seq, &c.Content, &contentZstd, &c.ChunkType, &c.ImagePath); err != nil {
-			return nil, err
-		}
-		if c.Content, err = decodeChunkText(c.Content, contentZstd, fmt.Sprintf("chunk %d", c.ID)); err != nil {
-			return nil, err
-		}
-		chunks = append(chunks, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return chunks, nil
-}
-
-func (s *Store) getChunksWithoutEmbedding(force bool, typ CollectionType, filterType bool) ([]Chunk, error) {
-	return s.getChunksWithoutEmbeddingContext(context.Background(), force, typ, filterType)
+	return s.fetchChunksWithoutEmbeddingContext(ctx, force, pendingChunkScope{collectionID: collectionID})
 }
 
 // pendingChunkScope selects the scope of the pending-chunk count and
@@ -474,6 +442,34 @@ func scanPendingChunkRows(rows *sql.Rows) ([]Chunk, error) {
 	return chunks, rows.Err()
 }
 
+// pendingChunkColumns is the shared SELECT list for every pending-chunk
+// fetch, so the column order and the COALESCE defaults cannot drift between
+// the full fetch and the keyset pages; all of them scan rows through
+// scanPendingChunkRows.
+const pendingChunkColumns = `chunks.id, chunks.document_id, chunks.seq, chunks.content, chunks.content_zstd,
+	COALESCE(chunks.chunk_type, ?), COALESCE(chunks.image_path, '')`
+
+// fetchChunksWithoutEmbeddingContext returns all pending chunks (or all
+// chunks when force is set) for the scope, decoded through the shared
+// scanner.
+func (s *Store) fetchChunksWithoutEmbeddingContext(ctx context.Context, force bool, sc pendingChunkScope) ([]Chunk, error) {
+	where, whereArgs := pendingChunkWhere(!force, sc)
+	query := `SELECT ` + pendingChunkColumns + sc.fromClause() + where
+	args := make([]interface{}, 0, 1+len(whereArgs))
+	args = append(args, ChunkTypeText)
+	args = append(args, whereArgs...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	chunks, err := scanPendingChunkRows(rows)
+	if err != nil {
+		return nil, fmt.Errorf("get chunks without embedding rows: %w", err)
+	}
+	return chunks, nil
+}
+
 // CountChunksWithoutEmbeddingContext returns (total, images) for the pending
 // chunk set of the given scope, mirroring the fetch predicate exactly:
 // force=true counts all chunks in scope, force=false only chunks whose
@@ -498,9 +494,9 @@ func (s *Store) CountChunksWithoutEmbeddingContext(ctx context.Context, collecti
 // GetChunksWithoutEmbeddingPageContext returns one keyset page (ordered by
 // chunks.id, strictly greater than afterID) of pending chunks for the scope,
 // decoded like the full-fetch methods. Streaming pages keeps a large backlog
-// from materializing with full content in one slice (audit 2026-12-05 P1).
-// Chunks persisted mid-pass drop out of the pendingOnly predicate without
-// affecting keyset advancement, since processed pages are id-ascending.
+// from materializing with full content in one slice. Chunks persisted
+// mid-pass drop out of the pendingOnly predicate without affecting keyset
+// advancement, since processed pages are id-ascending.
 func (s *Store) GetChunksWithoutEmbeddingPageContext(ctx context.Context, collectionID int64, typ CollectionType, afterID int64, limit int, force bool) ([]Chunk, error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("pending chunk page size must be positive, got %d", limit)
@@ -514,7 +510,7 @@ func (s *Store) GetChunksWithoutEmbeddingPageContext(ctx context.Context, collec
 		where += " AND chunks.id > ?"
 	}
 	whereArgs = append(whereArgs, afterID, limit)
-	query := `SELECT chunks.id, chunks.document_id, chunks.seq, chunks.content, chunks.content_zstd, COALESCE(chunks.chunk_type, ?), COALESCE(chunks.image_path, '')` + from + where + " ORDER BY chunks.id LIMIT ?"
+	query := `SELECT ` + pendingChunkColumns + from + where + " ORDER BY chunks.id LIMIT ?"
 	args := make([]interface{}, 0, 1+len(whereArgs))
 	args = append(args, ChunkTypeText)
 	args = append(args, whereArgs...)
@@ -524,48 +520,4 @@ func (s *Store) GetChunksWithoutEmbeddingPageContext(ctx context.Context, collec
 	}
 	defer rows.Close()
 	return scanPendingChunkRows(rows)
-}
-
-func (s *Store) getChunksWithoutEmbeddingContext(ctx context.Context, force bool, typ CollectionType, filterType bool) ([]Chunk, error) {
-	query := `SELECT chunks.id, chunks.document_id, chunks.seq, chunks.content, chunks.content_zstd, COALESCE(chunks.chunk_type, ?), COALESCE(chunks.image_path, '') FROM chunks`
-	args := []interface{}{ChunkTypeText}
-	if filterType {
-		query += " JOIN documents d ON d.id = chunks.document_id JOIN collections c ON c.id = d.collection_id"
-	}
-	if !force {
-		query += " WHERE chunks.embedding IS NULL"
-	}
-	if filterType {
-		if force {
-			query += " WHERE"
-		} else {
-			query += " AND"
-		}
-		query += " c.type = ?"
-		args = append(args, typ)
-	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var chunks []Chunk
-	for rows.Next() {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		var ch Chunk
-		var contentZstd []byte
-		if err := rows.Scan(&ch.ID, &ch.DocumentID, &ch.Seq, &ch.Content, &contentZstd, &ch.ChunkType, &ch.ImagePath); err != nil {
-			return nil, err
-		}
-		if ch.Content, err = decodeChunkText(ch.Content, contentZstd, fmt.Sprintf("chunk %d", ch.ID)); err != nil {
-			return nil, err
-		}
-		chunks = append(chunks, ch)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("get chunks without embedding rows: %w", err)
-	}
-	return chunks, nil
 }
