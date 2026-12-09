@@ -365,7 +365,7 @@ func TestUpdateChunkEmbeddingUpdatesVectorIndex(t *testing.T) {
 		t.Fatalf("initial sync: %v", err)
 	}
 
-	if err := store.UpdateChunkEmbeddingsBatchContext(context.Background(), []ChunkEmbeddingUpdate{{ChunkID: 1, Embedding: []float32{0, 1}}}, false); err != nil {
+	if err := store.PublishChunkEmbeddingsBatchContext(context.Background(), []ChunkEmbeddingUpdate{{ChunkID: 1, Embedding: []float32{0, 1}}}); err != nil {
 		t.Fatalf("UpdateChunkEmbedding: %v", err)
 	}
 	results, err := vi.Search([]float32{0, 1}, 1)
@@ -404,7 +404,7 @@ func TestUpdateChunkEmbeddingRebuildsHNSWForExistingID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := store.UpdateChunkEmbeddingsBatchContext(context.Background(), []ChunkEmbeddingUpdate{{ChunkID: chunkID, Embedding: []float32{0, 1}}}, false); err != nil {
+	if err := store.PublishChunkEmbeddingsBatchContext(context.Background(), []ChunkEmbeddingUpdate{{ChunkID: chunkID, Embedding: []float32{0, 1}}}); err != nil {
 		t.Fatalf("replace HNSW embedding: %v", err)
 	}
 	results, err := idx.Search([]float32{0, 1}, 1)
@@ -446,7 +446,7 @@ func TestUpdateChunkEmbeddingRestoresSQLiteWhenHNSWRebuildFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = store.UpdateChunkEmbeddingsBatchContext(context.Background(), []ChunkEmbeddingUpdate{{ChunkID: chunkID, Embedding: []float32{0, 1}}}, false)
+	err = store.PublishChunkEmbeddingsBatchContext(context.Background(), []ChunkEmbeddingUpdate{{ChunkID: chunkID, Embedding: []float32{0, 1}}})
 	if err == nil || !strings.Contains(err.Error(), "dimension mismatch") {
 		t.Fatalf("UpdateChunkEmbedding error = %v, want dimension mismatch", err)
 	}
@@ -684,7 +684,7 @@ func BenchmarkUpdateChunkEmbeddingsBatchWithVectorIndex(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := s.UpdateChunkEmbeddingsBatchContext(context.Background(), updates, false); err != nil {
+		if err := s.PublishChunkEmbeddingsBatchContext(context.Background(), updates); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -754,8 +754,8 @@ func TestUpdateChunkEmbeddingsBatchCrossesINGroups(t *testing.T) {
 			}
 
 			groups := (len(ids) + 499) / 500
-			if err := s.UpdateChunkEmbeddingsBatchContext(context.Background(), updates, false); err != nil {
-				t.Fatalf("UpdateChunkEmbeddingsBatchContext (%d ids across %d IN groups): %v", len(ids), groups, err)
+			if err := s.PublishChunkEmbeddingsBatchContext(context.Background(), updates); err != nil {
+				t.Fatalf("PublishChunkEmbeddingsBatchContext (%d ids across %d IN groups): %v", len(ids), groups, err)
 			}
 
 			// Every persisted embedding must equal the new vector — including
@@ -1087,7 +1087,7 @@ func TestUpdateChunkEmbeddingsBatchReportsAllRestoreFailures(t *testing.T) {
 		{ChunkID: ids[0], Embedding: []float32{0, 1}},
 		{ChunkID: ids[1], Embedding: []float32{0, 1}},
 	}
-	err = s.UpdateChunkEmbeddingsBatchContext(context.Background(), updates, false)
+	err = s.PublishChunkEmbeddingsBatchContext(context.Background(), updates)
 	if err == nil {
 		t.Fatal("expected a restore failure error")
 	}
@@ -1250,5 +1250,123 @@ func TestAppendFastFieldsReplacesStoredFieldSet(t *testing.T) {
 	}
 	if v, err := s.FastFields().Get(docID, "tags"); err != nil || v != "new" {
 		t.Fatalf("tags = %v (%v), want new after nil append", v, err)
+	}
+}
+
+// TestPublishChunkEmbeddingsAddsFreshIDsToHNSW pins the eager-add branch on
+// a real HNSW index: fresh IDs (not yet in the graph) are added
+// incrementally and immediately searchable, without a full rebuild.
+func TestPublishChunkEmbeddingsAddsFreshIDsToHNSW(t *testing.T) {
+	store := newTestStore(t)
+	idx, err := newHNSWIndex(2, 16, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.SetVectorIndex(idx)
+
+	col, err := store.CreateCollection("hnsw-add", CollectionTypeMarkdown, t.TempDir(), "*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	docID, err := store.UpsertDocument(col.ID, "note.md", "Note", "h1", 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertChunk(docID, 0, "fresh", nil); err != nil {
+		t.Fatal(err)
+	}
+	var chunkID int64
+	if err := store.db.QueryRow(`SELECT id FROM chunks WHERE document_id = ?`, docID).Scan(&chunkID); err != nil {
+		t.Fatal(err)
+	}
+
+	// The chunk is persisted first and published second, like a pass that
+	// embeds a batch and hands it to the store.
+	if err := store.PersistChunkEmbeddingContext(context.Background(), chunkID, []float32{1, 0}); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+	if idx.Contains(chunkID) {
+		t.Fatal("fresh id must not be in the graph before publish")
+	}
+	if err := store.PublishChunkEmbeddingsBatchContext(context.Background(), []ChunkEmbeddingUpdate{{ChunkID: chunkID, Embedding: []float32{1, 0}}}); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if !idx.Contains(chunkID) {
+		t.Fatalf("fresh id %d missing from the graph after publish", chunkID)
+	}
+	results, err := idx.Search([]float32{1, 0}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || results[0].ChunkID != chunkID || results[0].Score < 0.99 {
+		t.Fatalf("search = %v, want chunk %d at ~1.0", results, chunkID)
+	}
+}
+
+// TestPublishChunkEmbeddingsMixedReplaceAndAdd pins the mixed batch: IDs the
+// graph already holds force the atomic full rebuild, which must also pick up
+// the fresh IDs in the same batch (they are not added by the skipped
+// incremental loop once a rebuild ran).
+func TestPublishChunkEmbeddingsMixedReplaceAndAdd(t *testing.T) {
+	store := newTestStore(t)
+	idx, err := newHNSWIndex(2, 16, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.SetVectorIndex(idx)
+
+	col, err := store.CreateCollection("hnsw-mixed", CollectionTypeMarkdown, t.TempDir(), "*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	docID, err := store.UpsertDocument(col.ID, "note.md", "Note", "h1", 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertChunk(docID, 0, "replaced", []float32{1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertChunk(docID, 1, "fresh", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SyncVectorIndexContext(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var replacedID, freshID int64
+	if err := store.db.QueryRow(`SELECT id FROM chunks WHERE document_id = ? AND seq = 0`, docID).Scan(&replacedID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`SELECT id FROM chunks WHERE document_id = ? AND seq = 1`, docID).Scan(&freshID); err != nil {
+		t.Fatal(err)
+	}
+	if !idx.Contains(replacedID) || idx.Contains(freshID) {
+		t.Fatalf("setup: replaced %v fresh %v", idx.Contains(replacedID), idx.Contains(freshID))
+	}
+
+	// One batch carrying a replacement (triggers the full rebuild) and a
+	// fresh ID (persisted first, so the rebuild must find it in SQLite).
+	if err := store.PublishChunkEmbeddingsBatchContext(context.Background(), []ChunkEmbeddingUpdate{
+		{ChunkID: replacedID, Embedding: []float32{0, 1}},
+		{ChunkID: freshID, Embedding: []float32{0.5, 0.5}},
+	}); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if !idx.Contains(freshID) {
+		t.Fatalf("fresh id %d missing from the graph after a mixed publish", freshID)
+	}
+	for _, tc := range []struct {
+		id int64
+		q  []float32
+	}{
+		{replacedID, []float32{0, 1}},
+		{freshID, []float32{0.5, 0.5}},
+	} {
+		results, err := idx.Search(tc.q, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(results) != 1 || results[0].ChunkID != tc.id || results[0].Score < 0.99 {
+			t.Fatalf("search %v = %v, want chunk %d at ~1.0", tc.q, results, tc.id)
+		}
 	}
 }

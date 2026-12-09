@@ -237,18 +237,6 @@ func (s *Store) PersistChunkEmbeddingsBatchContext(ctx context.Context, updates 
 	return nil
 }
 
-// UpdateChunkEmbeddingsBatchContext updates chunk embeddings in SQLite and,
-// unless the update is deferred, in the live vector index. Deferred passes
-// persist only and publish one complete graph afterwards; see
-// PersistChunkEmbeddingsBatchContext and PublishChunkEmbeddingsBatchContext
-// for the two halves.
-func (s *Store) UpdateChunkEmbeddingsBatchContext(ctx context.Context, updates []ChunkEmbeddingUpdate, deferVectorUpdate bool) error {
-	if deferVectorUpdate {
-		return s.PersistChunkEmbeddingsBatchContext(ctx, updates)
-	}
-	return s.PublishChunkEmbeddingsBatchContext(ctx, updates)
-}
-
 // PublishChunkEmbeddingsBatchContext updates chunk embeddings in SQLite in a
 // single transaction and publishes them to the live vector index: IDs
 // already in the graph are replaced through an atomic full rebuild — with

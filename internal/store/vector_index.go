@@ -122,7 +122,7 @@ func (h *hnswIndex) Add(id int64, vector []float32) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	// coder/hnsw v0.6.1 panics while replacing an existing key. Reject the
-	// duplicate here; Store.UpdateChunkEmbeddingsBatchContext handles
+	// duplicate here; Store.PublishChunkEmbeddingsBatchContext handles
 	// replacements through an atomic full rebuild instead of mutating graph
 	// connectivity.
 	if _, exists := h.graph.Lookup(id); exists {

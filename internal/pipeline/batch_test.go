@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -139,5 +140,41 @@ func TestEmbedPending_BatchModeIncrementalPublish(t *testing.T) {
 	}
 	if len(hits) != 1 || hits[0].Score < 0.99 {
 		t.Fatalf("vector search after batch pass = %v, want a hit at ~1.0", hits)
+	}
+}
+
+// TestEmbedPending_ForceRealtimeDefersThenRebuilds pins the deferred pass
+// contract end to end: a force realtime pass persists batches to SQLite
+// without touching the graph mid-pass, then the pass-final syncVectorIndex
+// publishes one complete graph — leaving search consistent even though no
+// eager add ever ran.
+func TestEmbedPending_ForceRealtimeDefersThenRebuilds(t *testing.T) {
+	db := newPipelineStore(t)
+	cfg := appConfigFor(t, func(c *config.Config) {
+		c.Embedding.Model = "model-b"
+		c.Embedding.Dimensions = 2
+		c.Embedding.APIKey = "test-key"
+	})
+	idx, err := store.NewVectorIndex(cfg)
+	if err != nil {
+		t.Fatalf("NewVectorIndex: %v", err)
+	}
+	db.SetVectorIndex(idx)
+	mock := &mockDocEmbedder{vec: []float32{1, 0}}
+	p := New(cfg, db, nil, embed.Provider{Document: mock, Capabilities: embed.Capabilities{RealtimeEmbeddings: true}})
+
+	var log captureLogger
+	if err := p.embedPendingContext(context.Background(), Options{Force: true, VectorIndex: true}, &log); err != nil {
+		t.Fatalf("force realtime pass: %v", err)
+	}
+	if !strings.Contains(log.buf.String(), "Syncing vector index...") {
+		t.Errorf("pass log = %q, want the final graph publish", log.buf.String())
+	}
+	hits, err := db.SearchVectorContext(context.Background(), []float32{1, 0}, 1, nil)
+	if err != nil {
+		t.Fatalf("vector search: %v", err)
+	}
+	if len(hits) != 1 || hits[0].Score < 0.99 {
+		t.Fatalf("search = %v, want the embedded chunk at ~1.0 after the pass-final rebuild", hits)
 	}
 }

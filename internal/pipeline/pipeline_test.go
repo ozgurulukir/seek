@@ -74,7 +74,7 @@ func TestEmbedVLTextChunks(t *testing.T) {
 
 	vlClient := embed.NewVLClient("test-key", "test-model", 3, ts.URL, embed.TaskPrefix{})
 	updated := 0
-	if err := embedVLTextContext(context.Background(), db, vlClient, chunks, testLogger{}, false, &updated, len(chunks)); err != nil {
+	if err := embedVLTextContext(context.Background(), newEmbeddingSink(db, Options{}), vlClient, chunks, testLogger{}, &updated, len(chunks)); err != nil {
 		t.Fatalf("embed VL text: %v", err)
 	}
 	if updated != 2 {
@@ -145,7 +145,7 @@ func TestEmbedVLImageChunks(t *testing.T) {
 
 	vlClient := embed.NewVLClient("test-key", "test-model", 3, ts.URL, embed.TaskPrefix{})
 	updated := 0
-	if err := embedVLImagesContext(context.Background(), db, vlClient, chunks, testLogger{}, false, &updated, len(chunks)); err != nil {
+	if err := embedVLImagesContext(context.Background(), newEmbeddingSink(db, Options{}), vlClient, chunks, testLogger{}, &updated, len(chunks)); err != nil {
 		t.Fatalf("embed VL images: %v", err)
 	}
 	if updated != 1 {
@@ -406,7 +406,7 @@ func TestEmbedBatchContext_CanceledCtx(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	updated, err := embedBatchContext(ctx, db, fakeBatchEmbedder{}, chunks, []string{"Chunk 1"}, testLogger{}, false)
+	updated, err := embedBatchContext(ctx, newEmbeddingSink(db, Options{}), fakeBatchEmbedder{}, chunks, []string{"Chunk 1"}, testLogger{})
 	if err == nil {
 		t.Fatalf("expected error for canceled context, got none (updated=%d)", updated)
 	}
