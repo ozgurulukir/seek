@@ -5,6 +5,18 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **refactor(pipeline): name the embedding publish decision in one sink**:
+  the force-vs-eager vector-index update choice was a bare bool computed at
+  two sites and threaded through eight pipeline signatures alongside the
+  store handle. The pass now constructs one `embeddingSink` at the mode
+  split — deferred passes persist batches and publish one complete graph at
+  pass end, eager passes publish every batch through the store's
+  replace-aware operation — and the store exposes the two halves as named
+  operations (`PersistChunkEmbeddingsBatchContext` /
+  `PublishChunkEmbeddingsBatchContext`) instead of a multiplexing bool.
+  Behavior is unchanged; new tests pin eager adds, mixed replace+add
+  batches, and the pass-final rebuild on a real vector index.
+
 - **fix(pipeline): publish the vector index after force batch passes**: a
   `seek embed --force --batch` run persisted the re-embedded vectors to
   SQLite while deferring the graph update, then returned without the publish
