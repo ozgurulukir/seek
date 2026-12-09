@@ -190,13 +190,10 @@ type ChunkEmbeddingUpdate struct {
 	Embedding []float32
 }
 
-func (s *Store) UpdateChunkEmbeddingContext(ctx context.Context, chunkID int64, embedding []float32) error {
-	return s.UpdateChunkEmbeddingsBatchContext(ctx, []ChunkEmbeddingUpdate{{ChunkID: chunkID, Embedding: embedding}}, false)
-}
-
-// PersistChunkEmbeddingContext updates SQLite without touching the live
-// vector index. Forced embedding passes use it and publish one complete graph
-// after all vectors have been persisted.
+// PersistChunkEmbeddingContext is the single-chunk form of
+// PersistChunkEmbeddingsBatchContext: it updates SQLite without touching the
+// live vector index. Production passes always go through the batch methods;
+// this form exists for focused tests and benchmarks.
 func (s *Store) PersistChunkEmbeddingContext(ctx context.Context, chunkID int64, embedding []float32) error {
 	return s.PersistChunkEmbeddingsBatchContext(ctx, []ChunkEmbeddingUpdate{{ChunkID: chunkID, Embedding: embedding}})
 }
@@ -224,6 +221,9 @@ func (s *Store) PersistChunkEmbeddingsBatchContext(ctx context.Context, updates 
 			return err
 		}
 		if len(u.Embedding) == 0 {
+			// An empty embedding would write a non-NULL empty blob, which
+			// permanently removes the chunk from the pending set while the
+			// vector index never sees it. Skip instead.
 			continue
 		}
 		if _, err := stmt.ExecContext(ctx, encodeEmbedding(u.Embedding), u.ChunkID); err != nil {

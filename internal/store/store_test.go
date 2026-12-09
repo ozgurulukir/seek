@@ -365,7 +365,7 @@ func TestUpdateChunkEmbeddingUpdatesVectorIndex(t *testing.T) {
 		t.Fatalf("initial sync: %v", err)
 	}
 
-	if err := store.UpdateChunkEmbeddingContext(context.Background(), 1, []float32{0, 1}); err != nil {
+	if err := store.UpdateChunkEmbeddingsBatchContext(context.Background(), []ChunkEmbeddingUpdate{{ChunkID: 1, Embedding: []float32{0, 1}}}, false); err != nil {
 		t.Fatalf("UpdateChunkEmbedding: %v", err)
 	}
 	results, err := vi.Search([]float32{0, 1}, 1)
@@ -404,7 +404,7 @@ func TestUpdateChunkEmbeddingRebuildsHNSWForExistingID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := store.UpdateChunkEmbeddingContext(context.Background(), chunkID, []float32{0, 1}); err != nil {
+	if err := store.UpdateChunkEmbeddingsBatchContext(context.Background(), []ChunkEmbeddingUpdate{{ChunkID: chunkID, Embedding: []float32{0, 1}}}, false); err != nil {
 		t.Fatalf("replace HNSW embedding: %v", err)
 	}
 	results, err := idx.Search([]float32{0, 1}, 1)
@@ -446,7 +446,7 @@ func TestUpdateChunkEmbeddingRestoresSQLiteWhenHNSWRebuildFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = store.UpdateChunkEmbeddingContext(context.Background(), chunkID, []float32{0, 1})
+	err = store.UpdateChunkEmbeddingsBatchContext(context.Background(), []ChunkEmbeddingUpdate{{ChunkID: chunkID, Embedding: []float32{0, 1}}}, false)
 	if err == nil || !strings.Contains(err.Error(), "dimension mismatch") {
 		t.Fatalf("UpdateChunkEmbedding error = %v, want dimension mismatch", err)
 	}

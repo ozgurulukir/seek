@@ -122,8 +122,9 @@ func (h *hnswIndex) Add(id int64, vector []float32) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	// coder/hnsw v0.6.1 panics while replacing an existing key. Reject the
-	// duplicate here; Store.UpdateChunkEmbeddingContext handles replacements
-	// through an atomic full rebuild instead of mutating graph connectivity.
+	// duplicate here; Store.UpdateChunkEmbeddingsBatchContext handles
+	// replacements through an atomic full rebuild instead of mutating graph
+	// connectivity.
 	if _, exists := h.graph.Lookup(id); exists {
 		return fmt.Errorf("vector id %d already exists", id)
 	}
