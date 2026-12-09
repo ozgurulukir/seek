@@ -46,8 +46,12 @@ func TestStreamPendingChunks_PagesAcrossKeyset(t *testing.T) {
 	p.pageSize = 3 // 10 pending chunks -> pages of 3+3+3+1
 
 	var log captureLogger
-	if err := p.streamPendingChunks(context.Background(), Options{}, &log, 10, 0, false); err != nil {
+	saved, err := p.streamPendingChunks(context.Background(), Options{}, &log, 10, 0, false)
+	if err != nil {
 		t.Fatalf("streamPendingChunks: %v", err)
+	}
+	if saved != 10 {
+		t.Errorf("saved = %d, want 10", saved)
 	}
 	if mock.items != 10 {
 		t.Errorf("expected 10 chunks embedded across pages, got %d", mock.items)

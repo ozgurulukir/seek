@@ -16,6 +16,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -290,10 +291,27 @@ func (p *Pipeline) embedPendingContext(ctx context.Context, opts Options, log Lo
 	}
 	log.Printf("Found %d chunks needing embeddings (%d text, %d image)", total, total-images, images)
 	deferVectorUpdate := opts.Force && opts.VectorIndex
-	if err := p.streamPendingChunks(ctx, opts, log, total-images, images, deferVectorUpdate); err != nil {
-		return err
+	persisted, streamErr := p.streamPendingChunks(ctx, opts, log, total-images, images, deferVectorUpdate)
+	// A deferred pass saves vectors to SQLite without touching the graph, and
+	// a later incremental sync never repairs IDs that are already in it. So
+	// the pass must publish even when it stops early: the batches saved
+	// before a failure would otherwise keep serving their old vectors. A
+	// cancelled pass has no context left to publish with; an eager pass
+	// published every batch as it went.
+	if streamErr != nil && !(deferVectorUpdate && persisted > 0 && ctx.Err() == nil) {
+		return streamErr
 	}
-	return p.syncVectorIndexIfNeeded(ctx, opts, log)
+	if streamErr != nil {
+		log.Printf("\n  publishing the %d chunk(s) saved before the failure\n", persisted)
+	}
+	publishErr := p.syncVectorIndexIfNeeded(ctx, opts, log)
+	if streamErr != nil && publishErr != nil {
+		return errors.Join(streamErr, publishErr)
+	}
+	if publishErr != nil {
+		return publishErr
+	}
+	return streamErr
 }
 
 func (p *Pipeline) fetchPendingChunks(ctx context.Context, opts Options, log Logger) (textChunks, imageChunks []store.Chunk, err error) {
@@ -329,19 +347,21 @@ func (p *Pipeline) fetchPendingChunks(ctx context.Context, opts Options, log Log
 }
 
 // streamPendingChunks processes the realtime/VL pending set in keyset pages
-// of batchPendingPage chunks so a large backlog never materializes with full
-// content in one slice (audit 2026-12-05 P1). The vector index is refreshed
-// once at the end by the caller; deferVectorUpdate and the text/image split
-// stay per page. textTotal/imageTotal come from the COUNT query that mirrors
-// the fetch predicate, so progress lines stay exact without loading content.
-func (p *Pipeline) streamPendingChunks(ctx context.Context, opts Options, log Logger, textTotal, imageTotal int, deferVectorUpdate bool) error {
+// of batchPendingChunk chunks so a large backlog never materializes with full
+// content in one slice (~1 GB+ of chunk text at 1M pending chunks). The
+// vector index is refreshed once at the end by the caller; deferVectorUpdate
+// and the text/image split stay per page. textTotal/imageTotal come from the
+// COUNT query that mirrors the fetch predicate, so progress lines stay exact
+// without loading content. The returned count is how many chunks the pass
+// saved, so the caller can still publish them when the pass stops early.
+func (p *Pipeline) streamPendingChunks(ctx context.Context, opts Options, log Logger, textTotal, imageTotal int, deferVectorUpdate bool) (int, error) {
 	multimodal := p.cfg.Config.Embedding.IsMultimodal()
 	if multimodal {
 		if p.provider.VLQuery == nil {
-			return fmt.Errorf("multimodal embedding client unavailable — check embedding.vl_base_url")
+			return 0, fmt.Errorf("multimodal embedding client unavailable — check embedding.vl_base_url")
 		}
 	} else if p.provider.Document == nil {
-		return fmt.Errorf("text embedding client unavailable — check embedding.api_key")
+		return 0, fmt.Errorf("text embedding client unavailable — check embedding.api_key")
 	}
 	// Fail fast on a partially configured VL provider before any page is
 	// embedded: checking only inside the loop could persist image pages and
@@ -349,10 +369,10 @@ func (p *Pipeline) streamPendingChunks(ctx context.Context, opts Options, log Lo
 	// missing. The pass is resumable, but a fully up-front refusal is cheaper
 	// to reason about and matches the pre-streaming behavior.
 	if multimodal && textTotal > 0 && p.provider.VLText == nil {
-		return fmt.Errorf("multimodal text embedding capability unavailable")
+		return 0, fmt.Errorf("multimodal text embedding capability unavailable")
 	}
 	if multimodal && imageTotal > 0 && p.provider.VLImage == nil {
-		return fmt.Errorf("multimodal image embedding capability unavailable")
+		return 0, fmt.Errorf("multimodal image embedding capability unavailable")
 	}
 	if imageTotal > 0 && !multimodal {
 		log.Printf("  WARN: %d image chunks skipped (model %q does not support multimodal)", imageTotal, p.cfg.Config.Embedding.Model)
@@ -372,11 +392,11 @@ func (p *Pipeline) streamPendingChunks(ctx context.Context, opts Options, log Lo
 
 	for afterID := int64(0); ; {
 		if err := ctx.Err(); err != nil {
-			return err
+			return textUpdated + imageUpdated, err
 		}
 		page, err := p.db.GetChunksWithoutEmbeddingPageContext(ctx, opts.CollectionID, store.CollectionType(opts.Type), afterID, p.pageSize, opts.Force)
 		if err != nil {
-			return fmt.Errorf("fetch pending chunk page: %w", err)
+			return textUpdated + imageUpdated, fmt.Errorf("fetch pending chunk page: %w", err)
 		}
 		if len(page) == 0 {
 			break
@@ -392,12 +412,12 @@ func (p *Pipeline) streamPendingChunks(ctx context.Context, opts Options, log Lo
 		if multimodal {
 			if len(pageText) > 0 {
 				if err := embedVLTextContext(ctx, p.db, p.provider.VLText, pageText, log, deferVectorUpdate, &textUpdated, textTotal); err != nil {
-					return err
+					return textUpdated + imageUpdated, err
 				}
 			}
 			if len(pageImage) > 0 {
 				if err := embedVLImagesContext(ctx, p.db, p.provider.VLImage, pageImage, log, deferVectorUpdate, &imageUpdated, imageTotal); err != nil {
-					return err
+					return textUpdated + imageUpdated, err
 				}
 			}
 		} else if len(pageText) > 0 {
@@ -406,7 +426,7 @@ func (p *Pipeline) streamPendingChunks(ctx context.Context, opts Options, log Lo
 				texts[i] = ch.Content
 			}
 			if err := embedRealtimeContext(ctx, p.db, p.provider.Document, pageText, texts, log, deferVectorUpdate, &textUpdated, textTotal); err != nil {
-				return err
+				return textUpdated + imageUpdated, err
 			}
 		}
 		afterID = page[len(page)-1].ID
@@ -424,7 +444,7 @@ func (p *Pipeline) streamPendingChunks(ctx context.Context, opts Options, log Lo
 	} else if textTotal > 0 {
 		log.Printf("Embedded %d/%d text chunks", textUpdated, textTotal)
 	}
-	return nil
+	return textUpdated + imageUpdated, nil
 }
 
 // embedBatchPending runs the async provider batch over the whole pending set
