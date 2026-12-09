@@ -566,3 +566,24 @@ func TestSyncConversationReportsDroppedImages(t *testing.T) {
 		t.Errorf("ContentHash = %q, want the synced hash", doc.ContentHash)
 	}
 }
+
+// TestDroppedImageError_CapsListedReasons pins the summary shape: the count
+// covers every dropped image while the listed reasons stay bounded, so a
+// transcript that fails all of its images does not produce an unbounded
+// WARN line and report entry.
+func TestDroppedImageError_CapsListedReasons(t *testing.T) {
+	issues := make([]source.ScanIssue, maxDroppedImageReasons+3)
+	for i := range issues {
+		issues[i] = source.ScanIssue{Err: fmt.Errorf("drop %d", i+1)}
+	}
+	got := droppedImageError(issues).Error()
+	if prefix := fmt.Sprintf("%d image(s) dropped: ", len(issues)); !strings.HasPrefix(got, prefix) {
+		t.Errorf("summary = %q, want the prefix %q", got, prefix)
+	}
+	if want := fmt.Sprintf("drop %d; and 3 more", maxDroppedImageReasons); !strings.HasSuffix(got, want) {
+		t.Errorf("summary = %q, want it to end with %q", got, want)
+	}
+	if strings.Contains(got, fmt.Sprintf("drop %d", maxDroppedImageReasons+1)) {
+		t.Errorf("summary = %q, lists reasons beyond the cap", got)
+	}
+}
