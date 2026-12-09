@@ -13,8 +13,8 @@ func (idx *Indexer) syncClaude(col *store.Collection) error {
 		return source.ScanClaudeFilesContext(idx.ctx())
 	}, func(path string, fromLine int) (ConversationBatch, error) {
 		convID := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-		msgs, imgs, err := source.ParseClaudeFileWithImagesContext(idx.ctx(), path, fromLine, convID)
-		batch := ConversationBatch{SessionID: convID, Images: imgs}
+		msgs, imgs, imageIssues, err := source.ParseClaudeFileWithImagesContext(idx.ctx(), path, fromLine, convID)
+		batch := ConversationBatch{SessionID: convID, Images: imgs, ImageIssues: imageIssues}
 		if len(msgs) > 0 {
 			batch.Text = source.ClaudeConversationToText(msgs)
 			for _, msg := range msgs {
@@ -33,8 +33,8 @@ func (idx *Indexer) syncCodex(col *store.Collection) error {
 	return idx.syncConversation(col, func() ([]source.ConversationFile, []source.ScanIssue, error) {
 		return source.ScanCodexFilesContext(idx.ctx())
 	}, func(path string, fromLine int) (ConversationBatch, error) {
-		msgs, sessionID, imgs, err := source.ParseCodexFileWithImagesContext(idx.ctx(), path, fromLine)
-		batch := ConversationBatch{SessionID: sessionID, Images: imgs}
+		msgs, sessionID, imgs, imageIssues, err := source.ParseCodexFileWithImagesContext(idx.ctx(), path, fromLine)
+		batch := ConversationBatch{SessionID: sessionID, Images: imgs, ImageIssues: imageIssues}
 		if len(msgs) > 0 {
 			batch.Text = source.ConversationToText(msgs)
 			for _, msg := range msgs {

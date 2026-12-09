@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -494,5 +495,74 @@ func TestSyncConversationEmptyAppendRecordsHash(t *testing.T) {
 	chunks, err = db.GetChunksWithoutEmbeddingContext(context.Background(), true)
 	if err != nil || len(chunks) != 1 || chunks[0].ID != before {
 		t.Fatalf("unchanged sync re-parsed the file: chunks = %+v (%v), want 1 with id %d", chunks, err, before)
+	}
+}
+
+// sliceLogger captures log lines so tests can assert the exact WARN output.
+type sliceLogger struct{ msgs []string }
+
+func (l *sliceLogger) Printf(format string, args ...any) {
+	l.msgs = append(l.msgs, fmt.Sprintf(format, args...))
+}
+
+// TestSyncConversationReportsDroppedImages pins the partial-loss contract:
+// images a parser recognized but could not materialize surface as a WARN
+// line and a report entry, without counting the transcript as failed.
+func TestSyncConversationReportsDroppedImages(t *testing.T) {
+	idx, db, col := cleanupTestIndexer(t)
+	logs := &sliceLogger{}
+	idx.WithLogger(logs)
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte("alpha question\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	scanFiles := func() ([]source.ConversationFile, []source.ScanIssue, error) {
+		return []source.ConversationFile{{Path: path, Mtime: 100.0, ContentHash: "hash-v1"}}, nil, nil
+	}
+	parseFile := func(p string, fromLine int) (ConversationBatch, error) {
+		return ConversationBatch{
+			SessionID: "s1",
+			Text:      "alpha question",
+			ImageIssues: []source.ScanIssue{
+				{Path: p, Err: fmt.Errorf("line 2: undecodable image base64: illegal base64 data")},
+			},
+		}, nil
+	}
+
+	if err := idx.syncConversation(col, scanFiles, parseFile, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	report := idx.LastReport()
+	if report.Failed != 0 {
+		t.Fatalf("Failed = %d, want 0: a dropped image is not a file failure", report.Failed)
+	}
+	if report.Warnings != 1 {
+		t.Fatalf("Warnings = %d, want 1", report.Warnings)
+	}
+	imageFailures := 0
+	for _, failure := range report.Errors {
+		if failure.Kind == "images" {
+			imageFailures++
+			if !strings.Contains(failure.Error, "1 image(s) dropped") {
+				t.Errorf("failure entry = %q, want the dropped-image summary", failure.Error)
+			}
+		}
+	}
+	if imageFailures != 1 {
+		t.Fatalf("images report entries = %d, want 1", imageFailures)
+	}
+	joined := strings.Join(logs.msgs, "")
+	if !strings.Contains(joined, "WARN: images ") || !strings.Contains(joined, path) {
+		t.Fatalf("log = %q, want a WARN line naming the transcript", joined)
+	}
+
+	// The transcript itself still indexed.
+	doc, err := db.GetDocumentContext(context.Background(), col.ID, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.ContentHash != "hash-v1" {
+		t.Errorf("ContentHash = %q, want the synced hash", doc.ContentHash)
 	}
 }

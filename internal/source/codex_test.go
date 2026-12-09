@@ -254,9 +254,9 @@ func TestParseCodexFileWithImages(t *testing.T) {
 	}
 	path := writeTempFile(t, strings.Join(lines, "\n"))
 
-	msgs, sessionID, _, err := ParseCodexFileWithImages(path, 0)
+	msgs, sessionID, _, _, err := ParseCodexFileWithImagesContext(context.Background(), path, 0)
 	if err != nil {
-		t.Fatalf("ParseCodexFileWithImages: %v", err)
+		t.Fatalf("ParseCodexFileWithImagesContext: %v", err)
 	}
 	if sessionID != "sess-img-1" {
 		t.Errorf("expected sessionID %q, got %q", "sess-img-1", sessionID)
@@ -305,9 +305,9 @@ func TestParseCodexFileWithImages_EmptyTextWithImages(t *testing.T) {
 	}
 	path := writeTempFile(t, strings.Join(lines, "\n"))
 
-	msgs, sessionID, images, err := ParseCodexFileWithImages(path, 0)
+	msgs, sessionID, images, _, err := ParseCodexFileWithImagesContext(context.Background(), path, 0)
 	if err != nil {
-		t.Fatalf("ParseCodexFileWithImages: %v", err)
+		t.Fatalf("ParseCodexFileWithImagesContext: %v", err)
 	}
 	if sessionID != "sess-123" {
 		t.Errorf("sessionID = %q, want %q", sessionID, "sess-123")
@@ -442,7 +442,7 @@ func TestParseCodexFileWithImagesContext(t *testing.T) {
 	path := writeTempFile(t, strings.Join(lines, "\n"))
 
 	t.Run("success background context", func(t *testing.T) {
-		msgs, sessionID, imgs, err := ParseCodexFileWithImagesContext(context.Background(), path, 0)
+		msgs, sessionID, imgs, _, err := ParseCodexFileWithImagesContext(context.Background(), path, 0)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -461,7 +461,7 @@ func TestParseCodexFileWithImagesContext(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel() // pre-cancel context
 
-		_, _, _, err := ParseCodexFileWithImagesContext(ctx, path, 0)
+		_, _, _, _, err := ParseCodexFileWithImagesContext(ctx, path, 0)
 		if err == nil {
 			t.Fatal("expected error for canceled context, got nil")
 		}
@@ -469,7 +469,7 @@ func TestParseCodexFileWithImagesContext(t *testing.T) {
 
 	t.Run("fromLine offset", func(t *testing.T) {
 		// skip session_meta and first line, start from line 2
-		msgs, sessionID, imgs, err := ParseCodexFileWithImagesContext(context.Background(), path, 2)
+		msgs, sessionID, imgs, _, err := ParseCodexFileWithImagesContext(context.Background(), path, 2)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -489,9 +489,41 @@ func TestParseCodexFileWithImagesContext(t *testing.T) {
 	})
 
 	t.Run("missing file", func(t *testing.T) {
-		_, _, _, err := ParseCodexFileWithImagesContext(context.Background(), filepath.Join(t.TempDir(), "nonexistent.jsonl"), 0)
+		_, _, _, _, err := ParseCodexFileWithImagesContext(context.Background(), filepath.Join(t.TempDir(), "nonexistent.jsonl"), 0)
 		if err == nil {
 			t.Fatal("expected error for missing file, got nil")
 		}
 	})
+}
+
+func TestParseCodexFileWithImagesContext_ReportsURIDrops(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	// An input_image pointing at a remote URL is an intended image the
+	// parser cannot materialize: it must surface as a drop issue, and the
+	// line number must point at the offending JSONL line.
+	lines := []string{
+		`{"type":"session_meta","payload":{"id":"sess-drop"}}`,
+		`{"type":"response_item","payload":{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/pic.png"}]}}`,
+	}
+	path := writeTempFile(t, strings.Join(lines, "\n"))
+
+	_, _, images, issues, err := ParseCodexFileWithImagesContext(context.Background(), path, 0)
+	if err != nil {
+		t.Fatalf("ParseCodexFileWithImagesContext: %v", err)
+	}
+	if len(images) != 0 {
+		t.Fatalf("expected 0 images, got %d", len(images))
+	}
+	if len(issues) != 1 {
+		t.Fatalf("expected 1 drop issue, got %d", len(issues))
+	}
+	if issues[0].Path != path {
+		t.Errorf("issue path = %q, want the transcript path", issues[0].Path)
+	}
+	if !strings.Contains(issues[0].Err.Error(), "line 2") || !strings.Contains(issues[0].Err.Error(), "unparseable image data URI") {
+		t.Errorf("issue = %v, want the line number and the unparseable-URI reason", issues[0].Err)
+	}
 }
