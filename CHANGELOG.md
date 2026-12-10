@@ -5,6 +5,17 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(extractor,semantic,cmd): bound remote decodes and pin the WARN log
+  prefix**: two remote responses were still decoded without a size limit —
+  the semantic client's successful `/tag` response and the xberg client's
+  `/formats` listing — while the embed clients cap bodies at 64/256 MiB, so
+  a misconfigured or hostile endpoint could exhaust memory on the decode
+  path. Both are now decoded through a reader bounded at the exact cap (16
+  MiB for tag envelopes, 1 MiB for the format listing), far above any
+  legitimate answer, with tests pinning the boundary in both clients. A
+  repo-level guard test also pins the `WARN:` log-prefix convention, which
+  was normalized once but had nothing keeping the `WARNING:`/`warning:`
+  spellings from creeping back.
 - **fix(cmd): harden unit paths and cover service stop/status on every
   platform**: systemd expands specifiers like `%h` and `%s` in `ExecStart`
   and `append:` paths, so the unit and log path validators now reject

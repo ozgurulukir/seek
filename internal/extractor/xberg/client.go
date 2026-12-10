@@ -23,6 +23,12 @@ import (
 // server answering with an unbounded body would otherwise OOM the sync.
 const maxExtractResponseBytes = 64 << 20 // 64 MiB
 
+// maxFormatsResponseBytes bounds how much of the GET /formats listing is
+// decoded. The listing is a short static array, so the cap sits far above
+// any legitimate answer; it exists for the same reason as the extract cap —
+// the body is remote data.
+const maxFormatsResponseBytes = 1 << 20 // 1 MiB
+
 // Client is an extractor.Extractor backed by a remote xberg serve API.
 // It POSTs files as multipart byte uploads (xberg disables local-URI inputs
 // by default for safety), and requests markdown output by default so that
@@ -200,7 +206,9 @@ func (c *Client) ensureFormats(ctx context.Context) error {
 		return fmt.Errorf("xberg: formats status %d", resp.StatusCode)
 	}
 	var fmts []supportedFormat
-	if err := json.NewDecoder(resp.Body).Decode(&fmts); err != nil {
+	// The exact cap, not cap+1: a streaming decoder has no length to check
+	// afterwards, so a longer body is simply cut and fails to decode.
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxFormatsResponseBytes)).Decode(&fmts); err != nil {
 		return fmt.Errorf("xberg: decode formats: %w", err)
 	}
 	for _, f := range fmts {

@@ -1,6 +1,7 @@
 package semantic
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -69,6 +70,40 @@ func TestClientTagRoundtrip(t *testing.T) {
 	}
 	if gotReq.MaxTags != 5 {
 		t.Fatalf("max_tags not forwarded: %+v", gotReq)
+	}
+}
+
+// TestClientTagResponseBound pins the decode bound on a successful tag
+// response: an envelope exactly at the cap is read in full, and one past it
+// is rejected instead of buffered without limit.
+func TestClientTagResponseBound(t *testing.T) {
+	const head, tail = `{"results":[],"errors":[],"corpus_lang":"en","padding":"`, `"}`
+	tests := []struct {
+		name    string
+		padding int
+		wantErr bool
+	}{
+		{"at the cap", maxSemanticResponseBytes - len(head) - len(tail), false},
+		{"one past the cap", maxSemanticResponseBytes - len(head) - len(tail) + 1, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte(head))
+				w.Write(bytes.Repeat([]byte("x"), tt.padding))
+				w.Write([]byte(tail))
+			}))
+			defer srv.Close()
+
+			c := NewClient(srv.URL, 5*time.Second)
+			_, err := c.Tag(context.Background(), Request{Chunks: []Chunk{{ID: 0, Text: "Go concurrency"}}})
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Tag with a %d-byte response: err = %v, wantErr %t", len(head)+tt.padding+len(tail), err, tt.wantErr)
+			}
+			if tt.wantErr && !strings.Contains(err.Error(), "decode") {
+				t.Fatalf("err = %v, want a decode error from the response bound", err)
+			}
+		})
 	}
 }
 

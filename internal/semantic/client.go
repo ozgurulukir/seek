@@ -26,6 +26,12 @@ import (
 // rejected by the contract.
 const MaxTagsHardLimit = 20
 
+// maxSemanticResponseBytes bounds how many bytes of a successful (2xx) tag
+// response are decoded. The Go client sends at most semanticChunkCap chunks
+// per request, so legitimate envelopes sit far below this; a misconfigured
+// or hostile endpoint can no longer exhaust memory on the decode path.
+const maxSemanticResponseBytes = 16 << 20 // 16 MiB
+
 // Chunk is one piece of text to tag. ID is echoed back by the service.
 // Lang is an optional ISO 639-1 hint; when empty the service runs language
 // detection.
@@ -198,7 +204,12 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		return fmt.Errorf("semantic: %s %s: %s: %s", method, path, resp.Status, string(msg))
 	}
 	if out != nil {
-		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		// Bound the success-path body like the embed clients do: a
+		// misconfigured or hostile endpoint cannot exhaust memory on decode.
+		// Legitimate tag envelopes are far below the cap. The reader is the
+		// exact cap, not cap+1: a streaming decoder has no length to check
+		// afterwards, so a longer body is simply cut and fails to decode.
+		if err := json.NewDecoder(io.LimitReader(resp.Body, maxSemanticResponseBytes)).Decode(out); err != nil {
 			return fmt.Errorf("semantic: decode: %w", err)
 		}
 	}
