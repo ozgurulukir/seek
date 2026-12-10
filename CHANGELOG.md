@@ -55,6 +55,15 @@ All notable changes to `seek` are documented here. This follows
   as the claimable no-profile state, and the streaming embed pass relies on
   its up-front VL capability gate instead of unreachable per-page re-checks.
 
+- **chore(build): build on Go 1.27.5**: picks up the four standard-library
+  fixes the vulnerability scan gates on (GO-2026-7038 encoding/json memory
+  consumption, GO-2026-7049/7051/7052 net/http), keeping `GOTOOLCHAIN` in
+  the test and release workflows matched to `go.mod`. The release script's
+  gate now reads its toolchain pin from `go.mod` instead of hardcoding one
+  (the stale pin refused to run against the bumped module), the README badge
+  and `CONTRIBUTING.md` follow, and a guard test fails on any future pin
+  that drifts from the `go` directive.
+
 ## [0.6.13] - 2026-12-05
 
 - **refactor(store): resolve the vector-space gate through one shared decision**: the
