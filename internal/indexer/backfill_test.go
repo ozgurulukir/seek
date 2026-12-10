@@ -769,7 +769,7 @@ func TestBackfillSemanticIsolation(t *testing.T) {
 	// something to retrieve both before and after the backfill.
 	queryEmb := []float32{0.1, 0.2, 0.3}
 	embedChunkID := pending[0].ID
-	if err := db.UpdateChunkEmbeddingsBatchContext(context.Background(), []store.ChunkEmbeddingUpdate{{ChunkID: embedChunkID, Embedding: queryEmb}}, false); err != nil {
+	if err := db.PublishChunkEmbeddingsBatchContext(context.Background(), []store.ChunkEmbeddingUpdate{{ChunkID: embedChunkID, Embedding: queryEmb}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.SyncVectorIndexContext(context.Background()); err != nil {

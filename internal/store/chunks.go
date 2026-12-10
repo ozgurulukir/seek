@@ -237,14 +237,16 @@ func (s *Store) PersistChunkEmbeddingsBatchContext(ctx context.Context, updates 
 	return nil
 }
 
-// UpdateChunkEmbeddingsBatchContext updates chunk embeddings in SQLite in a single transaction
-// and updates or rebuilds the live vector index.
-func (s *Store) UpdateChunkEmbeddingsBatchContext(ctx context.Context, updates []ChunkEmbeddingUpdate, deferVectorUpdate bool) error {
+// PublishChunkEmbeddingsBatchContext updates chunk embeddings in SQLite in a
+// single transaction and publishes them to the live vector index: IDs
+// already in the graph are replaced through an atomic full rebuild — with
+// the previous embeddings restored when the rebuild fails, so DB and graph
+// stay consistent (note a failed re-embed therefore keeps its old vector and
+// drops out of the pending set; it is retried only on a forced pass) — and
+// fresh IDs are added incrementally.
+func (s *Store) PublishChunkEmbeddingsBatchContext(ctx context.Context, updates []ChunkEmbeddingUpdate) error {
 	if len(updates) == 0 {
 		return nil
-	}
-	if deferVectorUpdate {
-		return s.PersistChunkEmbeddingsBatchContext(ctx, updates)
 	}
 
 	vector := s.vector()
