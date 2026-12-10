@@ -29,7 +29,7 @@ func (b *scriptedBatchEmbedder) BatchEmbedAsyncContext(ctx context.Context, text
 // batchTestPipeline wires a real store with a real vector index and a fake
 // async-batch provider, the full composition the batch embed pass needs to
 // exercise SQLite persistence plus graph publication end to end.
-func batchTestPipeline(t *testing.T, db *store.Store, batch *scriptedBatchEmbedder) *Pipeline {
+func batchTestPipeline(t *testing.T, db *store.Store, batch *scriptedBatchEmbedder) (*Pipeline, store.VectorIndex) {
 	t.Helper()
 	cfg := appConfigFor(t, func(c *config.Config) {
 		c.Embedding.Model = "model-b"
@@ -48,7 +48,7 @@ func batchTestPipeline(t *testing.T, db *store.Store, batch *scriptedBatchEmbedd
 		Batch:        batch,
 		Capabilities: embed.Capabilities{AsyncBatch: true},
 	})
-	return p
+	return p, idx
 }
 
 // TestEmbedPending_BatchModePublishesVectorIndex pins the batch pass's
@@ -59,7 +59,7 @@ func batchTestPipeline(t *testing.T, db *store.Store, batch *scriptedBatchEmbedd
 func TestEmbedPending_BatchModePublishesVectorIndex(t *testing.T) {
 	db := newPipelineStore(t)
 	batch := &scriptedBatchEmbedder{vec: []float32{1, 0}}
-	p := batchTestPipeline(t, db, batch)
+	p, idx := batchTestPipeline(t, db, batch)
 	chunk, err := db.GetChunksWithoutEmbeddingContext(context.Background(), false)
 	if err != nil {
 		t.Fatalf("fetch pending: %v", err)
@@ -93,6 +93,13 @@ func TestEmbedPending_BatchModePublishesVectorIndex(t *testing.T) {
 	if len(remaining) != 0 {
 		t.Fatalf("expected no pending chunks after the force pass, got %d", len(remaining))
 	}
+	graphHits, err := idx.Search([]float32{0, 1}, 1)
+	if err != nil {
+		t.Fatalf("graph search: %v", err)
+	}
+	if len(graphHits) != 1 || graphHits[0].ChunkID != chunk[0].ID || graphHits[0].Score < 0.99 {
+		t.Fatalf("graph search after force batch = %v, want chunk %d at ~1.0", graphHits, chunk[0].ID)
+	}
 	hits, err := db.SearchVectorContext(context.Background(), []float32{0, 1}, 1, nil)
 	if err != nil {
 		t.Fatalf("vector search: %v", err)
@@ -108,11 +115,23 @@ func TestEmbedPending_BatchModePublishesVectorIndex(t *testing.T) {
 func TestEmbedPending_BatchModeIncrementalPublish(t *testing.T) {
 	db := newPipelineStore(t)
 	batch := &scriptedBatchEmbedder{vec: []float32{0.5, 0.5}}
-	p := batchTestPipeline(t, db, batch)
+	p, idx := batchTestPipeline(t, db, batch)
 
 	var log captureLogger
 	if err := p.embedPendingContext(context.Background(), Options{Batch: true, VectorIndex: true}, &log); err != nil {
 		t.Fatalf("batch pass: %v", err)
+	}
+	// Assert on the graph directly: SearchVectorContext falls back to a
+	// linear scan when the graph is empty and would hide a missed publish.
+	if idx.Len() != 1 {
+		t.Fatalf("graph holds %d vectors after incremental batch pass, want 1", idx.Len())
+	}
+	graphHits, err := idx.Search([]float32{0.5, 0.5}, 1)
+	if err != nil {
+		t.Fatalf("graph search: %v", err)
+	}
+	if len(graphHits) != 1 || graphHits[0].Score < 0.99 {
+		t.Fatalf("graph search after batch pass = %v, want a hit at ~1.0", graphHits)
 	}
 	hits, err := db.SearchVectorContext(context.Background(), []float32{0.5, 0.5}, 1, nil)
 	if err != nil {

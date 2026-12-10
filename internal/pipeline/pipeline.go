@@ -347,7 +347,7 @@ func (p *Pipeline) fetchPendingChunks(ctx context.Context, opts Options, log Log
 }
 
 // streamPendingChunks processes the realtime/VL pending set in keyset pages
-// of batchPendingChunk chunks so a large backlog never materializes with full
+// of batchPendingChunkPage chunks so a large backlog never materializes with full
 // content in one slice (~1 GB+ of chunk text at 1M pending chunks). The
 // vector index is refreshed once at the end by the caller; deferVectorUpdate
 // and the text/image split stay per page. textTotal/imageTotal come from the
