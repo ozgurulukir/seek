@@ -384,17 +384,11 @@ func (p *Pipeline) streamPendingChunks(ctx context.Context, opts Options, log Lo
 		}
 		if multimodal {
 			if len(pageText) > 0 {
-				if p.provider.VLText == nil {
-					return fmt.Errorf("multimodal text embedding capability unavailable")
-				}
 				if err := embedVLTextContext(ctx, p.db, p.provider.VLText, pageText, log, deferVectorUpdate, &textUpdated, textTotal); err != nil {
 					return err
 				}
 			}
 			if len(pageImage) > 0 {
-				if p.provider.VLImage == nil {
-					return fmt.Errorf("multimodal image embedding capability unavailable")
-				}
 				if err := embedVLImagesContext(ctx, p.db, p.provider.VLImage, pageImage, log, deferVectorUpdate, &imageUpdated, imageTotal); err != nil {
 					return err
 				}
@@ -499,7 +493,9 @@ func persistEmbeddingBatch(ctx context.Context, db *store.Store, chunks []store.
 	}
 	var updates []store.ChunkEmbeddingUpdate
 	for j, emb := range embeddings {
-		if emb == nil {
+		if len(emb) == 0 {
+			// Nothing to persist: neither record work for it nor send it to
+			// the store, whose persist loop skips empty embeddings anyway.
 			continue
 		}
 		idx := indexAt(j)

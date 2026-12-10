@@ -289,21 +289,21 @@ func (s *CollectionService) reindexCollections(ctx context.Context, cols []store
 	}
 
 	if resetApplied {
-		var (
-			pending    []store.Chunk
-			pendingErr error
-		)
+		// The verification only needs the pending-set size, so count instead
+		// of fetching full chunks: after a store-wide reset the pending set
+		// can be the entire corpus, and decoding all of its content just to
+		// classify images is wasted memory and time.
+		scope := int64(0)
 		if checkOthers {
-			pending, pendingErr = s.store.GetChunksWithoutEmbeddingForCollectionContext(ctx, cols[0].ID, false)
-		} else {
-			pending, pendingErr = s.store.GetChunksWithoutEmbeddingContext(ctx, false)
+			scope = cols[0].ID
 		}
-		required := s.requiredPendingEmbeddings(pending)
-		if pendingErr != nil || required > 0 {
-			if pendingErr == nil {
-				pendingErr = fmt.Errorf("%d supported chunks remain without embeddings", required)
+		total, images, countErr := s.store.CountChunksWithoutEmbeddingContext(ctx, scope, "", false)
+		required := s.requiredPendingEmbeddings(total, images)
+		if countErr != nil || required > 0 {
+			if countErr == nil {
+				countErr = fmt.Errorf("%d supported chunks remain without embeddings", required)
 			}
-			rebuildErr := fmt.Errorf("embedding rebuild incomplete: %w", pendingErr)
+			rebuildErr := fmt.Errorf("embedding rebuild incomplete: %w", countErr)
 			return results, s.restoreEmbeddingSpace(ctx, backup, rebuildErr)
 		}
 	}
@@ -317,17 +317,15 @@ func (s *CollectionService) restoreEmbeddingSpace(ctx context.Context, backup *s
 	return err
 }
 
-func (s *CollectionService) requiredPendingEmbeddings(pending []store.Chunk) int {
+// requiredPendingEmbeddings reports how many pending chunks the current
+// embedding model is expected to embed: every chunk for a multimodal model,
+// everything except image chunks otherwise. (total, images) comes straight
+// from CountChunksWithoutEmbeddingContext.
+func (s *CollectionService) requiredPendingEmbeddings(total, images int) int {
 	if s.cfg != nil && s.cfg.Config.Embedding.IsMultimodal() {
-		return len(pending)
+		return total
 	}
-	count := 0
-	for _, chunk := range pending {
-		if chunk.ChunkType != store.ChunkTypeImage {
-			count++
-		}
-	}
-	return count
+	return total - images
 }
 
 func (s *CollectionService) embeddingResetNeeded(ctx context.Context) (bool, error) {

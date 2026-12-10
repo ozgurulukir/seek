@@ -5,6 +5,18 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **refactor(store): one shared pending-chunk fetch path**: the store-wide,
+  type-scoped, and collection-scoped pending-chunk fetches now share a single
+  SELECT list, scanner, and WHERE builder, so the column order and text
+  decoding cannot drift between the full fetch and the keyset pages. The
+  post-reset reindex verification counts the pending set instead of decoding
+  every pending chunk with full content — the same classification, without
+  materializing the whole corpus. The test-only single-chunk embedding
+  wrapper is gone, the zero vector-space kind is named
+  (`VectorSpaceUnknown`) so a failed gate evaluation can no longer be misread
+  as the claimable no-profile state, and the streaming embed pass relies on
+  its up-front VL capability gate instead of unreachable per-page re-checks.
+
 ## [0.6.13] - 2026-12-05
 
 - **refactor(store): resolve the vector-space gate through one shared decision**: the
