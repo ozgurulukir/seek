@@ -196,9 +196,12 @@ run_gate() {
 	CGO_ENABLED=1 go test -tags "fts5 sqlite_fts5" ./...
 	# Vulnerability scan — mirrors .github/workflows/test.yml. Pin GOTOOLCHAIN
 	# to the module's toolchain so the govulncheck binary and the go toolchain
-	# it drives cannot skew. `go run ...@latest` avoids relying on GOPATH/bin
-	# being on PATH (which `go install` + a bare `govulncheck` would need).
-	GOTOOLCHAIN=go1.27.4 go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+	# it drives cannot skew. The pin is read from go.mod rather than spelled
+	# out: a literal here drifts on the next bump, and a stale one fails the
+	# gate outright once go.mod requires a newer toolchain. `go run ...@latest`
+	# avoids relying on GOPATH/bin being on PATH (which `go install` + a bare
+	# `govulncheck` would need).
+	GOTOOLCHAIN="go$(sed -n 's/^go //p' go.mod)" go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 	# Stale command check — mirrors .github/workflows/test.yml.
 	bash scripts/check-stale-commands.sh
 }

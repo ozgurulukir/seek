@@ -3,7 +3,7 @@
 [![Build](https://img.shields.io/github/actions/workflow/status/ozgurulukir/seek/test.yml?branch=main)](https://github.com/ozgurulukir/seek/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Version](https://img.shields.io/github/v/release/ozgurulukir/seek)](https://github.com/ozgurulukir/seek/releases)
-[![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?logo=go)](go.mod)
+[![Go](https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go)](go.mod)
 
 > **Personal hybrid search engine (BM25 + Vector + Re-ranking) for source code, markdown notes, and AI agent conversations — with a 100% local/offline mode.**
 

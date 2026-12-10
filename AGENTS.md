@@ -1,6 +1,6 @@
 # AGENTS.md — seek
 
-Guidance for AI coding agents working in `github.com/ozgurulukir/seek` (Go 1.27.4 via `go.mod`, `GOTOOLCHAIN=auto`).
+Guidance for AI coding agents working in `github.com/ozgurulukir/seek` (Go 1.27.5 via `go.mod`, `GOTOOLCHAIN=auto`).
 
 ## Build, test, and verify
 
@@ -26,7 +26,7 @@ go build -tags "fts5 sqlite_fts5" -o seek.exe .
 go test -tags "fts5 sqlite_fts5" ./...
 ```
 
-- **Vulnerability scan (CI):** `GOTOOLCHAIN=go1.27.4` with `govulncheck ./...` (keep `GOTOOLCHAIN` matched to `go.mod`).
+- **Vulnerability scan (CI):** `GOTOOLCHAIN=go1.27.5` with `govulncheck ./...` (keep `GOTOOLCHAIN` matched to `go.mod`).
 - **Golden `--help` snapshots:** regenerate `testdata/help/*.txt` with `go test -tags "fts5 sqlite_fts5" -update .` whenever `main.go` or command flags change; update `docs/cli-inventory.md` in the same change.
 - **Store tests & benchmarks:** `internal/store` tests open a real temp SQLite DB via `newTestStore(t)` + `t.TempDir()`. Benchmarks run with `go test -tags "fts5 sqlite_fts5" -bench . ./internal/store/`.
 

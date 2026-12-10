@@ -5,7 +5,7 @@ cgo/SQLite dependency, so please read the build notes before starting.
 
 ## Prerequisites
 
-- Go 1.27+ (`go.mod` specifies `go 1.27.4`, auto-downloaded when `GOTOOLCHAIN=auto`)
+- Go 1.27+ (`go.mod` specifies `go 1.27.5`, auto-downloaded when `GOTOOLCHAIN=auto`)
 - CGO enabled (`CGO_ENABLED=1`) — `mattn/go-sqlite3` requires it
 - FTS5 build tags: every build/test command needs `-tags "fts5 sqlite_fts5"`
 
