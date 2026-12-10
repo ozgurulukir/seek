@@ -20,8 +20,16 @@ const (
 	windowsTask  = "SeekSync"
 )
 
+// plistText escapes the characters XML requires escaped inside element
+// content. The plist interpolates the binary path and the log path into
+// <string> elements, and a home directory may legitimately contain & < >.
+func plistText(s string) string {
+	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
+}
+
 var plistTemplate = template.Must(template.New("plist").Funcs(template.FuncMap{
 	"shellQuote": agenthooks.ShellQuote,
+	"plistText":  plistText,
 }).Parse(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -32,14 +40,14 @@ var plistTemplate = template.Must(template.New("plist").Funcs(template.FuncMap{
 	<array>
 		<string>/bin/sh</string>
 		<string>-c</string>
-		<string>{{shellQuote .Binary}} sync</string>
+		<string>{{plistText (shellQuote .Binary)}} sync</string>
 	</array>
 	<key>StartInterval</key>
 	<integer>{{.Interval}}</integer>
 	<key>StandardOutPath</key>
-	<string>{{.LogPath}}</string>
+	<string>{{plistText .LogPath}}</string>
 	<key>StandardErrorPath</key>
-	<string>{{.LogPath}}</string>
+	<string>{{plistText .LogPath}}</string>
 	<key>RunAtLoad</key>
 	<true/>
 </dict>
@@ -106,6 +114,25 @@ func validateServiceUnitPath(bin string) error {
 	}
 	if strings.ContainsRune(bin, '"') {
 		return fmt.Errorf("invalid service binary path %q: contains a double quote", bin)
+	}
+	return nil
+}
+
+// validateServiceLogPath extends the binary rules to the log file the unit
+// templates interpolate. systemd takes the StandardOutput/StandardError
+// append: path verbatim and has no portable escape vocabulary, so those
+// characters are rejected rather than escaped, like the binary checks. The
+// path is derived from the user's home directory, guarding the same
+// hostile-HOME surface. Windows is intentionally untouched: the scheduled
+// task embeds only the binary, never the log path.
+func validateServiceLogPath(path string) error {
+	if err := validateServiceBinaryPath(path); err != nil {
+		return err
+	}
+	if i := strings.IndexFunc(path, func(r rune) bool {
+		return r == '"' || r == '&' || r == '<' || r == '>'
+	}); i >= 0 {
+		return fmt.Errorf("invalid service log path %q: contains %q", path, rune(path[i]))
 	}
 	return nil
 }
@@ -246,6 +273,9 @@ func startLinuxService(bin string, interval int) error {
 	if err := validateServiceUnitPath(bin); err != nil {
 		return fmt.Errorf("invalid service binary path: %w", err)
 	}
+	if err := validateServiceLogPath(logPath()); err != nil {
+		return fmt.Errorf("invalid service log path: %w", err)
+	}
 	dir := systemdDir()
 	if err := os.MkdirAll(dir, config.DefaultDirPerms); err != nil {
 		return fmt.Errorf("create systemd user dir: %w", err)
@@ -301,8 +331,13 @@ func startDarwinService(bin string, interval int) error {
 	if err := validateServiceUnitPath(bin); err != nil {
 		return fmt.Errorf("invalid service binary path: %w", err)
 	}
+	if err := validateServiceLogPath(logPath()); err != nil {
+		return fmt.Errorf("invalid service log path: %w", err)
+	}
 	path := plistPath()
-	_ = os.MkdirAll(filepath.Dir(path), config.DefaultDirPerms)
+	if err := os.MkdirAll(filepath.Dir(path), config.DefaultDirPerms); err != nil {
+		return fmt.Errorf("create plist dir: %w", err)
+	}
 
 	f, err := os.Create(path)
 	if err != nil {

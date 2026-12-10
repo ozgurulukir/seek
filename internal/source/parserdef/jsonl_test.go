@@ -819,3 +819,148 @@ func TestJSONL_SlidingWindow_DriftSurfacesErrorAndWithholdsCursor(t *testing.T) 
 		t.Fatalf("drifted session must be re-scanned after `since`: sessions=%+v errs=%+v", retried, retryErrs)
 	}
 }
+
+// TestJSONL_MalformedLineIsToleratedSilently pins the documented tolerance
+// for malformed JSON lines inside an otherwise healthy .jsonl transcript:
+// live append-only logs routinely carry a torn trailing line, so both
+// drivers must skip it without failing the session, without emitting a
+// WARN (that channel is reserved for valid-JSON schema drift), and without
+// disturbing the cursor. The healthy lines around it still index.
+func TestJSONL_MalformedLineIsToleratedSilently(t *testing.T) {
+	t.Run("classic", func(t *testing.T) {
+		dir := t.TempDir()
+		lines := []string{
+			`{not json at all`,
+			`{"type":"user","message":{"role":"user","content":"surviving question"}}`,
+			`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"surviving answer"}]}}`,
+		}
+		writeJSONLFile(t, dir, "classic-torn.jsonl", lines)
+
+		def := &ParserDef{
+			Format: 1,
+			Name:   "test-classic-torn",
+			Sources: []SourceSpec{{
+				Driver: "jsonl",
+				Paths:  []string{dir},
+				Versions: []VersionSpec{{
+					Version: 1,
+					Sessions: SessionsSpec{
+						IDFromFilename:  true,
+						CursorFromMtime: true,
+						CursorFormat:    "epoch_s",
+					},
+					Messages: MessagesSpec{
+						LineFilter:      []string{"user", "assistant"},
+						RoleField:       "type",
+						ContentPath:     "message.content",
+						ContentPathUser: "message.content",
+						TextTypes:       []string{"text"},
+					},
+				}},
+			}},
+		}
+		src, ver, files, err := def.Match()
+		if err != nil {
+			t.Fatalf("Match: %v", err)
+		}
+		sessions, sErrs, err := syncJSONLSessions(src, ver, files, time.Time{})
+		if err != nil {
+			t.Fatalf("sync: %v", err)
+		}
+		if len(sErrs) != 0 {
+			t.Fatalf("session errors = %v, want none for a malformed line", sErrs)
+		}
+		if len(sessions) != 1 {
+			t.Fatalf("sessions = %d, want 1", len(sessions))
+		}
+		var got []string
+		for _, m := range sessions[0].Messages {
+			got = append(got, m.Role+":"+m.Content)
+		}
+		want := "user:surviving question|assistant:surviving answer"
+		if strings.Join(got, "|") != want {
+			t.Errorf("messages = %v, want %v", got, want)
+		}
+		if sessions[0].Cursor.IsZero() {
+			t.Errorf("cursor = %v, want the mtime cursor to survive the torn line", sessions[0].Cursor)
+		}
+	})
+
+	t.Run("window", func(t *testing.T) {
+		dir := t.TempDir()
+		lines := []string{
+			`{"type":"model_io","request":{"messageOffset":0,"messages":[{"role":"user","content":"kept question"}]},"response":{"text":"kept answer"}}`,
+			`{"truncated rollout line`,
+		}
+		writeJSONLFile(t, dir, "window-torn.jsonl", lines)
+
+		def := &ParserDef{
+			Format: 1,
+			Name:   "test-window-torn",
+			Sources: []SourceSpec{{
+				Driver: "jsonl",
+				Paths:  []string{dir},
+				Versions: []VersionSpec{{
+					Version: 1,
+					Sessions: SessionsSpec{
+						IDFromFilename:  true,
+						CursorFromMtime: true,
+						CursorFormat:    "epoch_s",
+					},
+					Messages: MessagesSpec{
+						LineFilter:       []string{"model_io"},
+						MessagesPath:     "request.messages",
+						ItemRoleField:    "role",
+						ItemContentPath:  "content",
+						TextTypes:        []string{"text"},
+						OffsetField:      "request.messageOffset",
+						ResponseTextPath: "response.text",
+					},
+				}},
+			}},
+		}
+		if err := def.Validate(); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+
+		// Capture stderr: a torn line must stay silent — exactly zero WARN,
+		// in contrast to the schema-drift path, which warns once per file.
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldErr := os.Stderr
+		os.Stderr = w
+		defer func() { os.Stderr = oldErr }()
+
+		src, ver, files, err := def.Match()
+		if err != nil {
+			t.Fatalf("Match: %v", err)
+		}
+		sessions, sErrs, err := syncJSONLSessions(src, ver, files, time.Time{})
+		w.Close()
+		out, _ := io.ReadAll(r)
+		r.Close()
+
+		if err != nil {
+			t.Fatalf("sync: %v", err)
+		}
+		if n := strings.Count(string(out), "WARN:"); n != 0 {
+			t.Errorf("malformed-line warnings = %d, want 0; stderr: %q", n, string(out))
+		}
+		if len(sErrs) != 0 {
+			t.Fatalf("session errors = %v, want none for a malformed line", sErrs)
+		}
+		if len(sessions) != 1 {
+			t.Fatalf("sessions = %d, want 1", len(sessions))
+		}
+		var got []string
+		for _, m := range sessions[0].Messages {
+			got = append(got, m.Role+":"+m.Content)
+		}
+		want := "user:kept question|assistant:kept answer"
+		if strings.Join(got, "|") != want {
+			t.Errorf("messages = %v, want %v", got, want)
+		}
+	})
+}

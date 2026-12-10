@@ -1,6 +1,7 @@
 package source
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -378,5 +379,102 @@ func TestScanClaudeFilesReportsUnreadableTranscript(t *testing.T) {
 	}
 	if len(issues) != 1 || issues[0].Path != dangling {
 		t.Fatalf("issues = %v, want one issue for the unreadable transcript", issues)
+	}
+}
+
+// Claude image fixtures write into the image cache under HOME, so the tests
+// redirect it (and USERPROFILE for Windows) to a temp dir like the codex
+// image tests do.
+func claudeImageLine(t *testing.T, sourceType, data string) string {
+	t.Helper()
+	return `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"look at this"},{"type":"image","source":{"type":"` + sourceType + `","media_type":"image/png","data":"` + data + `"}}]}}`
+}
+
+func TestParseClaudeFileWithImagesContext_ExtractsAndReports(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	// "aGVsbG8=" decodes to "hello" — not a real PNG, but SaveImage only
+	// writes bytes, so it lands in the cache as one extracted image.
+	lines := []string{
+		claudeImageLine(t, "base64", "aGVsbG8="),
+		claudeImageLine(t, "base64", "!!!not-base64!!!"),
+	}
+	path := writeTempFile(t, strings.Join(lines, "\n"))
+
+	_, images, issues, err := ParseClaudeFileWithImagesContext(context.Background(), path, 0, "conv1234")
+	if err != nil {
+		t.Fatalf("ParseClaudeFileWithImagesContext: %v", err)
+	}
+	if len(images) != 1 {
+		t.Fatalf("expected 1 extracted image, got %d", len(images))
+	}
+	if len(issues) != 1 {
+		t.Fatalf("expected 1 drop issue, got %d", len(issues))
+	}
+	if issues[0].Path != path {
+		t.Errorf("issue path = %q, want the transcript path", issues[0].Path)
+	}
+	if !strings.Contains(issues[0].Err.Error(), "line 2") || !strings.Contains(issues[0].Err.Error(), "undecodable image base64") {
+		t.Errorf("issue = %v, want the line number and the undecodable-base64 reason", issues[0].Err)
+	}
+}
+
+func TestParseClaudeFileWithImagesContext_ReportsSaveFailure(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	// Occupy the image-cache path with a file so MkdirAll of the directory
+	// below it fails, forcing SaveImage to drop the image.
+	cache := filepath.Join(home, ".cache", "seek")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "images"), []byte("a file, not a dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	path := writeTempFile(t, claudeImageLine(t, "base64", "aGVsbG8="))
+	_, images, issues, err := ParseClaudeFileWithImagesContext(context.Background(), path, 0, "conv1234")
+	if err != nil {
+		t.Fatalf("ParseClaudeFileWithImagesContext: %v", err)
+	}
+	if len(images) != 0 {
+		t.Fatalf("expected 0 images when saving fails, got %d", len(images))
+	}
+	if len(issues) != 1 || !strings.Contains(issues[0].Err.Error(), "save image") {
+		t.Fatalf("issues = %v, want one save-image drop", issues)
+	}
+}
+
+func TestParseClaudeFileWithImagesContext_ReportsNonInlineSource(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	// An image block whose source is a URL is an intended image the parser
+	// never fetches: like the codex parser's non-data-URI image, it surfaces
+	// as a drop issue instead of being skipped silently. A block with no
+	// source at all carries nothing to report and stays silent.
+	lines := []string{
+		claudeImageLine(t, "url", ""),
+		`{"type":"user","message":{"role":"user","content":[{"type":"image"}]}}`,
+	}
+	path := writeTempFile(t, strings.Join(lines, "\n"))
+
+	_, images, issues, err := ParseClaudeFileWithImagesContext(context.Background(), path, 0, "conv1234")
+	if err != nil {
+		t.Fatalf("ParseClaudeFileWithImagesContext: %v", err)
+	}
+	if len(images) != 0 {
+		t.Fatalf("expected 0 images, got %d", len(images))
+	}
+	if len(issues) != 1 {
+		t.Fatalf("expected 1 drop issue, got %d", len(issues))
+	}
+	if want := `line 1: image source "url" is not inline base64`; !strings.Contains(issues[0].Err.Error(), want) {
+		t.Errorf("issue = %v, want %q", issues[0].Err, want)
 	}
 }

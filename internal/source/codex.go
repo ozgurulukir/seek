@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,15 +16,6 @@ import (
 type CodexMessage struct {
 	Role    string
 	Content string
-}
-
-type CodexConversation struct {
-	Path       string
-	SessionID  string
-	ThreadName string
-	CWD        string
-	Messages   []CodexMessage
-	Images     []ConversationImage
 }
 
 // ScanCodexFiles scans ~/.codex/ for conversation JSONL file paths without parsing them.
@@ -199,8 +191,13 @@ func parseCodexSessionMeta(payload json.RawMessage) string {
 	return meta.ID
 }
 
-func extractCodexImages(sessionID string, contentBlocks []codexContentBlock, textParts []string, prevMessages []CodexMessage, imgIdx *int) []ConversationImage {
+// extractCodexImages extracts images from one response item's content
+// blocks. Blocks that were clearly intended as images but cannot be
+// materialized (unparseable data URI, unsavable file) come back as
+// ScanIssues so the caller can report the partial loss.
+func extractCodexImages(sessionID string, contentBlocks []codexContentBlock, textParts []string, prevMessages []CodexMessage, imgIdx *int) ([]ConversationImage, []ScanIssue) {
 	var images []ConversationImage
+	var issues []ScanIssue
 	sid := sessionID
 	if len(sid) > 8 {
 		sid = sid[:8]
@@ -214,6 +211,14 @@ func extractCodexImages(sessionID string, contentBlocks []codexContentBlock, tex
 		// Parse data URI: "data:image/png;base64,iVBORw0K..."
 		mediaType, decoded, ok := parseDataURI(c.ImageURL)
 		if !ok {
+			// A URL seek would have to download is not a malformed data URI:
+			// name it as such, because unlike a decode failure it is not
+			// something a later re-parse can fix.
+			reason := "undecodable image data URI"
+			if !strings.HasPrefix(c.ImageURL, "data:") {
+				reason = "image URL is not an inline data URI"
+			}
+			issues = append(issues, ScanIssue{Err: errors.New(reason)})
 			continue
 		}
 
@@ -221,6 +226,9 @@ func extractCodexImages(sessionID string, contentBlocks []codexContentBlock, tex
 		savePath := filepath.Join(ImageCacheDir(), fmt.Sprintf("codex-%s-%d.%s", sid, *imgIdx, ext))
 
 		if err := SaveImage(decoded, mediaType, savePath); err != nil {
+			issues = append(issues, ScanIssue{
+				Err: fmt.Errorf("save image: %v", err),
+			})
 			continue
 		}
 
@@ -241,25 +249,25 @@ func extractCodexImages(sessionID string, contentBlocks []codexContentBlock, tex
 		})
 		(*imgIdx)++
 	}
-	return images
+	return images, issues
 }
 
-func processCodexResponseItem(payload json.RawMessage, sessionID string, messages []CodexMessage, imgIdx *int) (*CodexMessage, []ConversationImage, bool) {
+func processCodexResponseItem(payload json.RawMessage, sessionID string, messages []CodexMessage, imgIdx *int) (*CodexMessage, []ConversationImage, []ScanIssue, bool) {
 	var item struct {
 		Role    string          `json:"role"`
 		Content json.RawMessage `json:"content"`
 	}
 	if err := json.Unmarshal(payload, &item); err != nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 
 	var contentBlocks []codexContentBlock
 	if err := json.Unmarshal(item.Content, &contentBlocks); err != nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 
 	if item.Role != RoleUser && item.Role != RoleAssistant {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 
 	var textParts []string
@@ -278,27 +286,28 @@ func processCodexResponseItem(payload json.RawMessage, sessionID string, message
 	}
 
 	var imgs []ConversationImage
+	var issues []ScanIssue
 	if item.Role == RoleUser {
-		imgs = extractCodexImages(sessionID, contentBlocks, textParts, messages, imgIdx)
+		imgs, issues = extractCodexImages(sessionID, contentBlocks, textParts, messages, imgIdx)
 	}
 
-	return msg, imgs, true
+	return msg, imgs, issues, true
 }
 
-// ParseCodexFileWithImages parses a Codex JSONL file and extracts both messages and images.
-func ParseCodexFileWithImages(path string, fromLine int) ([]CodexMessage, string, []ConversationImage, error) {
-	return ParseCodexFileWithImagesContext(context.Background(), path, fromLine)
-}
-
-func ParseCodexFileWithImagesContext(ctx context.Context, path string, fromLine int) ([]CodexMessage, string, []ConversationImage, error) {
+// ParseCodexFileWithImagesContext parses a Codex JSONL file and extracts
+// messages, the session id, images, and the images that had to be dropped
+// (unparseable data URI, unsavable file) so the caller can surface the
+// partial loss.
+func ParseCodexFileWithImagesContext(ctx context.Context, path string, fromLine int) ([]CodexMessage, string, []ConversationImage, []ScanIssue, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, "", nil, err
+		return nil, "", nil, nil, err
 	}
 	defer f.Close()
 
 	var messages []CodexMessage
 	var images []ConversationImage
+	var issues []ScanIssue
 	var sessionID string
 
 	scanner := jsonl.NewScanner(f)
@@ -307,7 +316,7 @@ func ParseCodexFileWithImagesContext(ctx context.Context, path string, fromLine 
 
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
-			return nil, "", nil, err
+			return nil, "", nil, nil, err
 		}
 		lineNum++
 		if lineNum <= fromLine {
@@ -331,7 +340,7 @@ func ParseCodexFileWithImagesContext(ctx context.Context, path string, fromLine 
 			sessionID = parseCodexSessionMeta(raw.Payload)
 
 		case "response_item":
-			msg, extractedImgs, ok := processCodexResponseItem(raw.Payload, sessionID, messages, &imgIdx)
+			msg, extractedImgs, extractedIssues, ok := processCodexResponseItem(raw.Payload, sessionID, messages, &imgIdx)
 			if !ok {
 				continue
 			}
@@ -341,10 +350,16 @@ func ParseCodexFileWithImagesContext(ctx context.Context, path string, fromLine 
 			if len(extractedImgs) > 0 {
 				images = append(images, extractedImgs...)
 			}
+			for _, issue := range extractedIssues {
+				issues = append(issues, ScanIssue{
+					Path: path,
+					Err:  fmt.Errorf("line %d: %v", lineNum, issue.Err),
+				})
+			}
 		}
 	}
 
-	return messages, sessionID, images, scanner.Err()
+	return messages, sessionID, images, issues, scanner.Err()
 }
 
 // parseDataURI parses "data:image/png;base64,..." and returns mediaType, decoded bytes, and ok.
@@ -376,33 +391,6 @@ func parseDataURI(uri string) (string, []byte, bool) {
 	}
 
 	return mediaType, decoded, true
-}
-
-func parseCodexConversation(path string, threadNames map[string]string) (*CodexConversation, error) {
-	messages, sessionID, images, err := ParseCodexFileWithImages(path, 0)
-	if err != nil {
-		return nil, err
-	}
-
-	title := ""
-	if name, ok := threadNames[sessionID]; ok {
-		title = name
-	} else if len(messages) > 0 {
-		for _, m := range messages {
-			if m.Role == RoleUser {
-				title = Truncate(m.Content, TitleMaxLen)
-				break
-			}
-		}
-	}
-
-	return &CodexConversation{
-		Path:       path,
-		SessionID:  sessionID,
-		ThreadName: title,
-		Messages:   messages,
-		Images:     images,
-	}, nil
 }
 
 func loadSessionIndex(home string) map[string]string {

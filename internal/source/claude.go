@@ -18,15 +18,6 @@ type ClaudeMessage struct {
 	Content string
 }
 
-// ClaudeConversation represents a parsed Claude Code conversation.
-type ClaudeConversation struct {
-	Path     string
-	Project  string
-	Title    string
-	Messages []ClaudeMessage
-	Images   []ConversationImage
-}
-
 // ConversationFile represents a discovered JSONL file (lightweight, no parsing).
 type ConversationFile struct {
 	Path        string
@@ -125,20 +116,19 @@ func ParseClaudeFileContext(ctx context.Context, path string, fromLine int) ([]C
 	return messages, scanner.Err()
 }
 
-// ParseClaudeFileWithImages parses a Claude JSONL file and extracts both messages and images.
-func ParseClaudeFileWithImages(path string, fromLine int, convID string) ([]ClaudeMessage, []ConversationImage, error) {
-	return ParseClaudeFileWithImagesContext(context.Background(), path, fromLine, convID)
-}
-
-func ParseClaudeFileWithImagesContext(ctx context.Context, path string, fromLine int, convID string) ([]ClaudeMessage, []ConversationImage, error) {
+// ParseClaudeFileWithImagesContext parses a Claude JSONL file and extracts
+// messages, images, and the images that had to be dropped (undecodable or
+// unsavable) so the caller can surface the partial loss.
+func ParseClaudeFileWithImagesContext(ctx context.Context, path string, fromLine int, convID string) ([]ClaudeMessage, []ConversationImage, []ScanIssue, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer f.Close()
 
 	var messages []ClaudeMessage
 	var images []ConversationImage
+	var issues []ScanIssue
 	scanner := jsonl.NewScanner(f)
 	lineNum := 0
 	imgIdx := 0
@@ -148,7 +138,7 @@ func ParseClaudeFileWithImagesContext(ctx context.Context, path string, fromLine
 
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		lineNum++
 		if lineNum <= fromLine {
@@ -166,7 +156,8 @@ func ParseClaudeFileWithImagesContext(ctx context.Context, path string, fromLine
 		}
 
 		// Extract images from this line
-		lineImages := extractClaudeImages(line, convID, &imgIdx)
+		lineImages, lineIssues := extractClaudeImages(path, line, lineNum, convID, &imgIdx)
+		issues = append(issues, lineIssues...)
 		for i := range lineImages {
 			// Attach context: nearest text before or after
 			if len(allTexts) > 0 {
@@ -176,24 +167,30 @@ func ParseClaudeFileWithImagesContext(ctx context.Context, path string, fromLine
 		}
 	}
 
-	return messages, images, scanner.Err()
+	return messages, images, issues, scanner.Err()
 }
 
 // extractClaudeImages extracts images from a single JSONL line.
 // Claude images appear as:
 //   - User messages: {type: RoleUser, message: {role: RoleUser, content: [{type: "image", source: {type: "base64", media_type: "...", data: "..."}}]}}
 //   - Assistant messages: {type: RoleAssistant, message: [{type: "image", source: {type: "base64", media_type: "...", data: "..."}}]}
-func extractClaudeImages(line string, convID string, imgIdx *int) []ConversationImage {
+//
+// Blocks that were clearly intended as images but cannot be materialized
+// (undecodable base64, unsavable file, a source that is not inline base64)
+// come back as ScanIssues so the caller can report the partial loss;
+// unparseable lines and non-image blocks are filtered silently, matching the
+// line-level tolerance.
+func extractClaudeImages(path, line string, lineNum int, convID string, imgIdx *int) ([]ConversationImage, []ScanIssue) {
 	var raw struct {
 		Type    string          `json:"type"`
 		Message json.RawMessage `json:"message"`
 	}
 	if err := json.Unmarshal([]byte(line), &raw); err != nil {
-		return nil
+		return nil, nil
 	}
 
 	if raw.Type != RoleUser && raw.Type != RoleAssistant {
-		return nil
+		return nil, nil
 	}
 
 	var contentBlocks []json.RawMessage
@@ -203,24 +200,25 @@ func extractClaudeImages(line string, convID string, imgIdx *int) []Conversation
 			Content json.RawMessage `json:"content"`
 		}
 		if err := json.Unmarshal(raw.Message, &userMsg); err != nil {
-			return nil
+			return nil, nil
 		}
 		// content can be a string or array
 		var arr []json.RawMessage
 		if err := json.Unmarshal(userMsg.Content, &arr); err != nil {
-			return nil // string content, no images
+			return nil, nil // string content, no images
 		}
 		contentBlocks = arr
 	} else {
 		// Assistant: message is array directly or has content field
 		var arr []json.RawMessage
 		if err := json.Unmarshal(raw.Message, &arr); err != nil {
-			return nil
+			return nil, nil
 		}
 		contentBlocks = arr
 	}
 
 	var images []ConversationImage
+	var issues []ScanIssue
 	prefix := convID
 	if len(prefix) > 8 {
 		prefix = prefix[:8]
@@ -238,12 +236,32 @@ func extractClaudeImages(line string, convID string, imgIdx *int) []Conversation
 		if err := json.Unmarshal(block, &b); err != nil {
 			continue
 		}
-		if b.Type != "image" || b.Source.Type != "base64" || b.Source.Data == "" {
+		if b.Type != "image" {
+			continue
+		}
+		if b.Source.Type != "base64" {
+			// A typed source seek cannot read (a URL, a file id) is an image
+			// the transcript meant to carry; report it like a failed decode
+			// rather than skipping it silently. The codex parser reports the
+			// equivalent case, an input_image that is not a data URI.
+			if b.Source.Type != "" {
+				issues = append(issues, ScanIssue{
+					Path: path,
+					Err:  fmt.Errorf("line %d: image source %q is not inline base64", lineNum, b.Source.Type),
+				})
+			}
+			continue
+		}
+		if b.Source.Data == "" {
 			continue
 		}
 
 		decoded, err := base64.StdEncoding.DecodeString(b.Source.Data)
 		if err != nil {
+			issues = append(issues, ScanIssue{
+				Path: path,
+				Err:  fmt.Errorf("line %d: undecodable image base64: %v", lineNum, err),
+			})
 			continue
 		}
 
@@ -251,6 +269,10 @@ func extractClaudeImages(line string, convID string, imgIdx *int) []Conversation
 		savePath := filepath.Join(ImageCacheDir(), fmt.Sprintf("claude-%s-%d.%s", prefix, *imgIdx, ext))
 
 		if err := SaveImage(decoded, b.Source.MediaType, savePath); err != nil {
+			issues = append(issues, ScanIssue{
+				Path: path,
+				Err:  fmt.Errorf("line %d: save image: %v", lineNum, err),
+			})
 			continue
 		}
 
@@ -263,41 +285,7 @@ func extractClaudeImages(line string, convID string, imgIdx *int) []Conversation
 		*imgIdx++
 	}
 
-	return images
-}
-
-func parseClaudeConversation(path, projectsDir string) (*ClaudeConversation, error) {
-	// Extract project name from path
-	rel, _ := filepath.Rel(projectsDir, path)
-	parts := strings.SplitN(rel, string(filepath.Separator), 2)
-	project := parts[0]
-
-	// Use convID from filename (without extension)
-	convID := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-
-	messages, images, err := ParseClaudeFileWithImages(path, 0, convID)
-	if err != nil {
-		return nil, err
-	}
-
-	title := ""
-	if len(messages) > 0 {
-		// First user message becomes title
-		for _, m := range messages {
-			if m.Role == RoleUser {
-				title = Truncate(m.Content, TitleMaxLen)
-				break
-			}
-		}
-	}
-
-	return &ClaudeConversation{
-		Path:     path,
-		Project:  project,
-		Title:    title,
-		Messages: messages,
-		Images:   images,
-	}, nil
+	return images, issues
 }
 
 func parseClaudeLine(line string) (ClaudeMessage, bool) {

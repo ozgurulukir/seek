@@ -254,9 +254,9 @@ func TestParseCodexFileWithImages(t *testing.T) {
 	}
 	path := writeTempFile(t, strings.Join(lines, "\n"))
 
-	msgs, sessionID, _, err := ParseCodexFileWithImages(path, 0)
+	msgs, sessionID, _, _, err := ParseCodexFileWithImagesContext(context.Background(), path, 0)
 	if err != nil {
-		t.Fatalf("ParseCodexFileWithImages: %v", err)
+		t.Fatalf("ParseCodexFileWithImagesContext: %v", err)
 	}
 	if sessionID != "sess-img-1" {
 		t.Errorf("expected sessionID %q, got %q", "sess-img-1", sessionID)
@@ -305,9 +305,9 @@ func TestParseCodexFileWithImages_EmptyTextWithImages(t *testing.T) {
 	}
 	path := writeTempFile(t, strings.Join(lines, "\n"))
 
-	msgs, sessionID, images, err := ParseCodexFileWithImages(path, 0)
+	msgs, sessionID, images, _, err := ParseCodexFileWithImagesContext(context.Background(), path, 0)
 	if err != nil {
-		t.Fatalf("ParseCodexFileWithImages: %v", err)
+		t.Fatalf("ParseCodexFileWithImagesContext: %v", err)
 	}
 	if sessionID != "sess-123" {
 		t.Errorf("sessionID = %q, want %q", sessionID, "sess-123")
@@ -442,7 +442,7 @@ func TestParseCodexFileWithImagesContext(t *testing.T) {
 	path := writeTempFile(t, strings.Join(lines, "\n"))
 
 	t.Run("success background context", func(t *testing.T) {
-		msgs, sessionID, imgs, err := ParseCodexFileWithImagesContext(context.Background(), path, 0)
+		msgs, sessionID, imgs, _, err := ParseCodexFileWithImagesContext(context.Background(), path, 0)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -461,7 +461,7 @@ func TestParseCodexFileWithImagesContext(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel() // pre-cancel context
 
-		_, _, _, err := ParseCodexFileWithImagesContext(ctx, path, 0)
+		_, _, _, _, err := ParseCodexFileWithImagesContext(ctx, path, 0)
 		if err == nil {
 			t.Fatal("expected error for canceled context, got nil")
 		}
@@ -469,7 +469,7 @@ func TestParseCodexFileWithImagesContext(t *testing.T) {
 
 	t.Run("fromLine offset", func(t *testing.T) {
 		// skip session_meta and first line, start from line 2
-		msgs, sessionID, imgs, err := ParseCodexFileWithImagesContext(context.Background(), path, 2)
+		msgs, sessionID, imgs, _, err := ParseCodexFileWithImagesContext(context.Background(), path, 2)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -489,9 +489,55 @@ func TestParseCodexFileWithImagesContext(t *testing.T) {
 	})
 
 	t.Run("missing file", func(t *testing.T) {
-		_, _, _, err := ParseCodexFileWithImagesContext(context.Background(), filepath.Join(t.TempDir(), "nonexistent.jsonl"), 0)
+		_, _, _, _, err := ParseCodexFileWithImagesContext(context.Background(), filepath.Join(t.TempDir(), "nonexistent.jsonl"), 0)
 		if err == nil {
 			t.Fatal("expected error for missing file, got nil")
 		}
 	})
+}
+
+func TestParseCodexFileWithImagesContext_ReportsURIDrops(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	// Each input_image is an intended image the parser cannot materialize: it
+	// must surface as a drop issue naming the reason, and the line number
+	// must point at the offending JSONL line. A remote URL is not a malformed
+	// data URI and is reported as such: unlike a decode failure it is not
+	// something a later re-parse could fix.
+	tests := []struct {
+		name   string
+		url    string
+		reason string
+	}{
+		{"remote url", "https://example.com/pic.png", "image URL is not an inline data URI"},
+		{"malformed data uri", "data:image/png;base64,!!!not-base64!!!", "undecodable image data URI"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lines := []string{
+				`{"type":"session_meta","payload":{"id":"sess-drop"}}`,
+				`{"type":"response_item","payload":{"role":"user","content":[{"type":"input_image","image_url":"` + tt.url + `"}]}}`,
+			}
+			path := writeTempFile(t, strings.Join(lines, "\n"))
+
+			_, _, images, issues, err := ParseCodexFileWithImagesContext(context.Background(), path, 0)
+			if err != nil {
+				t.Fatalf("ParseCodexFileWithImagesContext: %v", err)
+			}
+			if len(images) != 0 {
+				t.Fatalf("expected 0 images, got %d", len(images))
+			}
+			if len(issues) != 1 {
+				t.Fatalf("expected 1 drop issue, got %d", len(issues))
+			}
+			if issues[0].Path != path {
+				t.Errorf("issue path = %q, want the transcript path", issues[0].Path)
+			}
+			if !strings.Contains(issues[0].Err.Error(), "line 2") || !strings.Contains(issues[0].Err.Error(), tt.reason) {
+				t.Errorf("issue = %v, want the line number and %q", issues[0].Err, tt.reason)
+			}
+		})
+	}
 }

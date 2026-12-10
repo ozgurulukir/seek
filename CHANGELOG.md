@@ -5,6 +5,32 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(pipeline): publish the vector index after force batch passes**: a
+  `seek embed --force --batch` run persisted the re-embedded vectors to
+  SQLite while deferring the graph update, then returned without the publish
+  step the realtime path runs — vector search silently kept serving the
+  pre-force vectors, and no later incremental sync repaired the graph because
+  the changed IDs were already present in it. The batch branch now finishes
+  with the same index sync as realtime (full rebuild under force, incremental
+  top-up otherwise), pinned by an end-to-end test over a real vector index.
+  A forced realtime pass that fails after saving some batches now publishes
+  those batches too, for the same reason: nothing later repairs them.
+- **fix(indexer): report conversation images that fail to materialize**:
+  images in Claude/Codex transcripts that could not be decoded or saved were
+  dropped silently, so a corrupted transcript indexed as if nothing were
+  missing. Those drops now surface as one aggregated `WARN:` per transcript
+  (with the offending line) plus a structured report entry; the transcript
+  itself still indexes and is not counted as failed. Both parsers also
+  report an image they can only reference — a Codex `input_image` that is not
+  a data URI, a Claude image whose source is not inline base64 — and the
+  summary lists at most five reasons behind the exact dropped count.
+- **fix(cmd): validate the service log path like the binary path**: the
+  systemd and launchd unit templates interpolate the log file verbatim, so
+  installing with a `HOME` containing control characters, quotes, or XML
+  specials now fails at install time with a clear error instead of writing a
+  broken unit. The launchd plist now also escapes the binary path, so one
+  containing `& < >` yields a valid document.
+
 - **refactor(store): one shared pending-chunk fetch path**: the store-wide,
   type-scoped, and collection-scoped pending-chunk fetches now share a single
   SELECT list, scanner, and WHERE builder, so the column order and text

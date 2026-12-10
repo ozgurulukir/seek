@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/ozgurulukir/seek/internal/chunk"
@@ -327,6 +328,10 @@ type ConversationBatch struct {
 	Title     string
 	SessionID string
 	Images    []source.ConversationImage
+	// ImageIssues carries the images a parser recognized but could not
+	// materialize (undecodable data, unsavable file). The transcript still
+	// indexes, so they surface as warnings and report entries, not failures.
+	ImageIssues []source.ScanIssue
 }
 
 // syncConversation abstracts the heavily duplicated logic between Claude and Codex
@@ -406,6 +411,16 @@ func (idx *Indexer) syncConversation(
 			idx.failFile(f.Path, "scan", "parse", err)
 			failed++
 			continue
+		}
+
+		// Images the parser recognized but could not materialize are
+		// sub-file partial loss: the transcript itself still indexes, so
+		// surface them as a warning and a report entry without counting the
+		// file as failed.
+		if len(batch.ImageIssues) > 0 {
+			dropErr := droppedImageError(batch.ImageIssues)
+			idx.warnf("  WARN: images %s: %v\n", f.Path, dropErr)
+			idx.recordFailure(f.Path, "images", dropErr)
 		}
 
 		if batch.Text == "" && len(batch.Images) == 0 {
@@ -496,6 +511,26 @@ func (idx *Indexer) syncConversation(
 	}
 	idx.log.Printf("\n")
 	return nil
+}
+
+// maxDroppedImageReasons caps how many per-image reasons a dropped-image
+// report lists. A transcript whose image cache is unwritable fails every
+// image the same way, and the WARN line and report entry must stay readable.
+const maxDroppedImageReasons = 5
+
+// droppedImageError summarizes the images a transcript parse recognized but
+// could not materialize: the count covers every dropped image, the listed
+// reasons only the first few.
+func droppedImageError(issues []source.ScanIssue) error {
+	reasons := make([]string, 0, min(len(issues), maxDroppedImageReasons))
+	for i, issue := range issues {
+		if i == maxDroppedImageReasons {
+			reasons = append(reasons, fmt.Sprintf("and %d more", len(issues)-i))
+			break
+		}
+		reasons = append(reasons, issue.Err.Error())
+	}
+	return fmt.Errorf("%d image(s) dropped: %s", len(issues), strings.Join(reasons, "; "))
 }
 
 // conversationTitle resolves the document title: the parser-provided title
