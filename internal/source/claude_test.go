@@ -478,3 +478,32 @@ func TestParseClaudeFileWithImagesContext_ReportsNonInlineSource(t *testing.T) {
 		t.Errorf("issue = %v, want %q", issues[0].Err, want)
 	}
 }
+
+// TestParseClaudeFileWithImagesContext_ConvIDCannotEscapeImageCache pins the
+// image-cache containment. Production callers derive the conversation id
+// from the transcript filename, but the parser accepts any id string, so a
+// path-shaped id must degrade to a plain filename component instead of
+// steering the saved path outside the image cache.
+func TestParseClaudeFileWithImagesContext_ConvIDCannotEscapeImageCache(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	lines := []string{claudeImageLine(t, "base64", "aGVsbG8=")}
+	path := writeTempFile(t, strings.Join(lines, "\n"))
+
+	_, images, _, err := ParseClaudeFileWithImagesContext(context.Background(), path, 0, "a/../../pw")
+	if err != nil {
+		t.Fatalf("ParseClaudeFileWithImagesContext: %v", err)
+	}
+	if len(images) != 1 {
+		t.Fatalf("expected 1 extracted image, got %d", len(images))
+	}
+	cacheDir := ImageCacheDir()
+	if dir := filepath.Dir(images[0].SavedPath); dir != cacheDir {
+		t.Errorf("image saved under %q, want the image cache %q", dir, cacheDir)
+	}
+	if base := filepath.Base(images[0].SavedPath); base != "claude-a_______-0.png" {
+		t.Errorf("image name = %q, want the sanitized conversation-id prefix", base)
+	}
+}

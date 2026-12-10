@@ -223,6 +223,7 @@ func extractClaudeImages(path, line string, lineNum int, convID string, imgIdx *
 	if len(prefix) > 8 {
 		prefix = prefix[:8]
 	}
+	prefix = sanitizeImagePrefix(prefix)
 
 	for _, block := range contentBlocks {
 		var b struct {

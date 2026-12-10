@@ -5,6 +5,15 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(source): keep conversation images inside the image cache**: the
+  image-cache filename prefix for Claude and Codex transcripts came from
+  the session/conversation id with only a length truncation. A codex id is
+  transcript content, so an id shaped like a relative path could steer the
+  saved image — and the directories its save creates — outside
+  `~/.cache/seek/images`. Both parsers now sanitize the truncated prefix to
+  filename-safe characters; UUID-style ids produce byte-identical
+  filenames, and containment is pinned by tests on both parsers.
+
 - **fix(pipeline): publish saved vectors when a deferred pass is interrupted**:
   a `seek embed --force` run interrupted by Ctrl-C persisted the batches it
   had already re-embedded to SQLite but never published them to the graph —

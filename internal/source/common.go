@@ -66,6 +66,22 @@ func ExtractExtension(mediaType string) string {
 	}
 }
 
+// sanitizeImagePrefix reduces a transcript-derived name to the characters
+// safe for one image-cache filename component. Session and conversation ids
+// come from indexed content, not from the filesystem, so an id carrying path
+// separators or a leading ".." must degrade to plain characters instead of
+// steering filepath.Join outside the image cache.
+func sanitizeImagePrefix(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			return r
+		default:
+			return '_'
+		}
+	}, s)
+}
+
 // hashFileContext returns the SHA-256 hex digest of a file's bytes. The
 // Claude and Codex scanners use it so the incremental skip compares content,
 // not just mtime — an in-place edit that preserves the timestamp must still
