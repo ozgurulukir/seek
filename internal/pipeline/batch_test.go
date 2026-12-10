@@ -170,6 +170,18 @@ func TestEmbedPending_ForceRealtimeDefersThenRebuilds(t *testing.T) {
 	if !strings.Contains(log.buf.String(), "Syncing vector index...") {
 		t.Errorf("pass log = %q, want the final graph publish", log.buf.String())
 	}
+	// Assert on the graph directly: SearchVectorContext falls back to a
+	// linear scan when the graph is empty and would hide a missed rebuild.
+	if idx.Len() != 1 {
+		t.Fatalf("graph holds %d vectors after deferred pass, want 1", idx.Len())
+	}
+	graphHits, err := idx.Search([]float32{1, 0}, 1)
+	if err != nil {
+		t.Fatalf("graph search: %v", err)
+	}
+	if len(graphHits) != 1 || graphHits[0].Score < 0.99 {
+		t.Fatalf("graph search = %v, want the embedded chunk at ~1.0 after the pass-final rebuild", graphHits)
+	}
 	hits, err := db.SearchVectorContext(context.Background(), []float32{1, 0}, 1, nil)
 	if err != nil {
 		t.Fatalf("vector search: %v", err)
