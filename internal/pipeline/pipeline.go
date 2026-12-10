@@ -225,6 +225,51 @@ func (s embeddingSink) save(ctx context.Context, updates []store.ChunkEmbeddingU
 	return s.db.PublishChunkEmbeddingsBatchContext(ctx, updates)
 }
 
+// publishContext decides which context the pass-final vector-index publish
+// runs under, and reports whether that context is detached from the caller's.
+// A deferred pass that saved vectors owes the graph a publish whatever
+// happens next: SQLite now holds vectors the graph never received, a later
+// incremental sync never repairs IDs that are already in it, and a graph
+// left stale is certified as current when the store closes — so the old
+// vectors would keep serving until the next forced rebuild. The publish is
+// therefore detached before any interrupt, not after one: deciding by the
+// context's state here would leave open the interrupt that lands during the
+// rebuild. The store's sync honors cancellation and discards its candidate,
+// which ends the pass with every vector saved and none published.
+// Eager passes and passes with nothing saved keep the caller's context.
+//
+// The detached context mirrors the store's cancel-proof restore path. The
+// publish runs to completion: the caller's signal handler stays registered
+// for the life of the process, so neither a second Ctrl-C nor a plain kill
+// interrupts it. The candidate graph is built off-side and swapped in
+// atomically, so a hard kill mid-rebuild still leaves the old graph
+// untouched.
+func publishContext(ctx context.Context, deferred bool, saved int) (context.Context, bool) {
+	if deferred && saved > 0 {
+		return context.WithoutCancel(ctx), true
+	}
+	return ctx, false
+}
+
+// publishSaved runs the pass-final vector-index publish for a pass that
+// saved chunks, under the context publishContext chooses. It owns the
+// interrupt messaging around a detached publish, so the user is told why
+// the process keeps running after Ctrl-C: once before, when the interrupt
+// already stopped the embedding, and once after, when it landed inside the
+// publish of a pass that had otherwise completed.
+func (p *Pipeline) publishSaved(ctx context.Context, opts Options, log Logger, sink embeddingSink, saved int) error {
+	publishCtx, detached := publishContext(ctx, sink.deferred, saved)
+	interruptedBefore := ctx.Err() != nil
+	if detached && interruptedBefore {
+		log.Printf("\n  publishing the %d chunk(s) saved before the interrupt; this step runs to completion\n", saved)
+	}
+	err := p.syncVectorIndexIfNeeded(publishCtx, opts, log)
+	if detached && !interruptedBefore && ctx.Err() != nil {
+		log.Printf("\n  interrupted while publishing the vector index; the publish was completed\n")
+	}
+	return err
+}
+
 // chunkTexts projects chunks to their content for the embedding clients.
 func chunkTexts(chunks []store.Chunk) []string {
 	texts := make([]string, len(chunks))
@@ -299,14 +344,15 @@ func (p *Pipeline) embedPendingContext(ctx context.Context, opts Options, log Lo
 		if p.provider.Document == nil {
 			return fmt.Errorf("text embedding client unavailable — check embedding.api_key")
 		}
-		if err := p.embedBatchPending(ctx, textChunks, imageChunks, log, sink); err != nil {
+		saved, err := p.embedBatchPending(ctx, textChunks, imageChunks, log, sink)
+		if err != nil {
 			return err
 		}
 		// A deferred update persists vectors without touching the graph, and
 		// a later incremental sync never repairs IDs that are already in it —
 		// so the pass must publish here exactly like the realtime path:
 		// full rebuild under force, incremental top-up otherwise.
-		return p.syncVectorIndexIfNeeded(ctx, opts, log)
+		return p.publishSaved(ctx, opts, log, sink, saved)
 	}
 
 	// Realtime/VL passes stream the pending set in keyset pages of
@@ -326,17 +372,19 @@ func (p *Pipeline) embedPendingContext(ctx context.Context, opts Options, log Lo
 	persisted, streamErr := p.streamPendingChunks(ctx, opts, log, total-images, images, sink)
 	// A deferred pass saves vectors to SQLite without touching the graph, and
 	// a later incremental sync never repairs IDs that are already in it. So
-	// the pass must publish even when it stops early: the batches saved
-	// before a failure would otherwise keep serving their old vectors. A
-	// cancelled pass has no context left to publish with; an eager pass
-	// published every batch as it went.
-	if streamErr != nil && !(sink.deferred && persisted > 0 && ctx.Err() == nil) {
+	// the pass must publish even when it stops early — provider failure or
+	// interrupt alike: the batches saved before the stop would otherwise keep
+	// serving their old vectors. An eager pass published every batch as it
+	// went.
+	if streamErr != nil && !(sink.deferred && persisted > 0) {
 		return streamErr
 	}
-	if streamErr != nil {
+	// A provider failure announces its own publish; an interrupt is announced
+	// by publishSaved, which also covers the interrupt that lands later.
+	if streamErr != nil && ctx.Err() == nil {
 		log.Printf("\n  publishing the %d chunk(s) saved before the failure\n", persisted)
 	}
-	publishErr := p.syncVectorIndexIfNeeded(ctx, opts, log)
+	publishErr := p.publishSaved(ctx, opts, log, sink, persisted)
 	if streamErr != nil && publishErr != nil {
 		return errors.Join(streamErr, publishErr)
 	}
@@ -479,22 +527,24 @@ func (p *Pipeline) streamPendingChunks(ctx context.Context, opts Options, log Lo
 // (batch mode uploads everything by design, so it keeps the full fetch) and
 // persists the returned embeddings in one pass. Multimodal models never reach
 // here: the batch API is text-only and the multimodal rejection happens up
-// front in the pass entry.
-func (p *Pipeline) embedBatchPending(ctx context.Context, textChunks, imageChunks []store.Chunk, log Logger, sink embeddingSink) error {
+// front in the pass entry. The returned count is how many chunks the pass
+// saved, so the caller knows whether the graph is owed a publish.
+func (p *Pipeline) embedBatchPending(ctx context.Context, textChunks, imageChunks []store.Chunk, log Logger, sink embeddingSink) (int, error) {
 	if len(imageChunks) > 0 {
 		log.Printf("  WARN: %d image chunks skipped (model %q does not support multimodal)", len(imageChunks), p.cfg.Config.Embedding.Model)
 		log.Printf("  To embed images, set model to a multimodal model (e.g. qwen3-vl-embedding) or set embedding.multimodal: true")
 	}
 	// Nothing to embed text-wise (only image chunks): skip the embed call
 	// entirely rather than round-trip an empty batch.
-	if len(textChunks) > 0 {
-		updated, err := embedBatchContext(ctx, sink, p.provider.Batch, textChunks, chunkTexts(textChunks), log)
-		if err != nil {
-			return err
-		}
-		log.Printf("Embedded %d/%d text chunks", updated, len(textChunks))
+	if len(textChunks) == 0 {
+		return 0, nil
 	}
-	return nil
+	updated, err := embedBatchContext(ctx, sink, p.provider.Batch, textChunks, chunkTexts(textChunks), log)
+	if err != nil {
+		return 0, err
+	}
+	log.Printf("Embedded %d/%d text chunks", updated, len(textChunks))
+	return updated, nil
 }
 
 func (p *Pipeline) syncVectorIndexIfNeeded(ctx context.Context, opts Options, log Logger) error {
