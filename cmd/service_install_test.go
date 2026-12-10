@@ -2,11 +2,13 @@ package cmd
 
 import (
 	"encoding/xml"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -337,5 +339,261 @@ func TestServiceStartCmdClampsInterval(t *testing.T) {
 func TestRunLaunchctlRejectsNullByte(t *testing.T) {
 	if _, err := runLaunchctl("bootout", "gui/0\x00/evil"); err == nil || !strings.Contains(err.Error(), "null byte") {
 		t.Fatalf("runLaunchctl = %v, want a null-byte rejection", err)
+	}
+}
+
+func TestStopDarwinServiceRemovesPlist(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubs := stubBinDir(t, "launchctl")
+	path := plistPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stopErr error
+	out := captureStdout(t, func() { stopErr = stopDarwinService() })
+	if stopErr != nil {
+		t.Fatalf("stopDarwinService: %v", stopErr)
+	}
+	want := []string{fmt.Sprintf("bootout gui/%d %s", os.Getuid(), path)}
+	if calls := readCalls(t, stubs, "launchctl"); !slices.Equal(calls, want) {
+		t.Errorf("launchctl calls = %v, want %v", calls, want)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("plist still exists after stop: %v", err)
+	}
+	if !strings.Contains(out, "Service stopped and removed.") {
+		t.Errorf("output = %q, want the stopped confirmation", out)
+	}
+}
+
+func TestStopDarwinServiceToleratesBootoutNotLoaded(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubBinDir(t, "launchctl")
+	t.Setenv("FAKE_EXIT", "3")
+	path := plistPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stopErr error
+	out := captureStdout(t, func() { stopErr = stopDarwinService() })
+	if stopErr != nil {
+		t.Fatalf("stopDarwinService: %v", stopErr)
+	}
+	// Exit 3 means the service was already not loaded: no WARN, and the
+	// stale plist is still cleaned up.
+	if strings.Contains(out, "WARN") {
+		t.Errorf("output = %q, want no WARN for the already-not-loaded case", out)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("plist still exists after stop: %v", err)
+	}
+	if !strings.Contains(out, "Service stopped and removed.") {
+		t.Errorf("output = %q, want the stopped confirmation", out)
+	}
+}
+
+func TestStopDarwinServiceWarnsOnBootoutFailure(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubBinDir(t, "launchctl")
+	t.Setenv("FAKE_EXIT", "1")
+	path := plistPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stopErr error
+	out := captureStdout(t, func() { stopErr = stopDarwinService() })
+	if stopErr != nil {
+		t.Fatalf("stopDarwinService: %v", stopErr)
+	}
+	if !strings.Contains(out, "WARN: launchctl bootout") {
+		t.Errorf("output = %q, want a WARN naming the bootout failure", out)
+	}
+}
+
+func TestStopDarwinServiceNotInstalled(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubs := stubBinDir(t, "launchctl")
+
+	var stopErr error
+	out := captureStdout(t, func() { stopErr = stopDarwinService() })
+	if stopErr != nil {
+		t.Fatalf("stopDarwinService: %v", stopErr)
+	}
+	if calls := readCalls(t, stubs, "launchctl"); calls != nil {
+		t.Errorf("launchctl calls = %v, want none for an uninstalled service", calls)
+	}
+	if !strings.Contains(out, "Service not installed.") {
+		t.Errorf("output = %q, want the not-installed notice", out)
+	}
+}
+
+func TestStopWindowsServiceDeletesTask(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubs := stubBinDir(t, "schtasks")
+
+	var stopErr error
+	out := captureStdout(t, func() { stopErr = stopWindowsService() })
+	if stopErr != nil {
+		t.Fatalf("stopWindowsService: %v", stopErr)
+	}
+	calls := readCalls(t, stubs, "schtasks")
+	if len(calls) != 2 {
+		t.Fatalf("schtasks calls = %v, want /Query then /Delete", calls)
+	}
+	if !strings.Contains(calls[0], "/Query") || !strings.Contains(calls[0], "/TN "+windowsTask) {
+		t.Errorf("first call = %q, want the /Query probe", calls[0])
+	}
+	if !strings.Contains(calls[1], "/Delete") || !strings.Contains(calls[1], "/TN "+windowsTask) {
+		t.Errorf("second call = %q, want the /Delete", calls[1])
+	}
+	if !strings.Contains(out, "Service stopped and removed from Task Scheduler.") {
+		t.Errorf("output = %q, want the stopped confirmation", out)
+	}
+}
+
+func TestStopWindowsServiceNotInstalled(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubs := stubBinDir(t, "schtasks")
+	t.Setenv("FAKE_EXIT", "1")
+
+	var stopErr error
+	out := captureStdout(t, func() { stopErr = stopWindowsService() })
+	if stopErr != nil {
+		t.Fatalf("stopWindowsService: %v", stopErr)
+	}
+	calls := readCalls(t, stubs, "schtasks")
+	if len(calls) != 1 {
+		t.Fatalf("schtasks calls = %v, want only the /Query probe", calls)
+	}
+	if !strings.Contains(out, "Service not installed.") {
+		t.Errorf("output = %q, want the not-installed notice", out)
+	}
+}
+
+func TestStatusWindowsServiceQueriesTask(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubBinDir(t, "schtasks")
+
+	var statusErr error
+	out := captureStdout(t, func() { statusErr = statusWindowsService() })
+	if statusErr != nil {
+		t.Fatalf("statusWindowsService: %v", statusErr)
+	}
+	if !strings.Contains(out, "Service status (Windows Task Scheduler):") {
+		t.Errorf("output = %q, want the status header", out)
+	}
+}
+
+func TestStatusWindowsServiceNotInstalled(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubBinDir(t, "schtasks")
+	t.Setenv("FAKE_EXIT", "1")
+
+	var statusErr error
+	out := captureStdout(t, func() { statusErr = statusWindowsService() })
+	if statusErr != nil {
+		t.Fatalf("statusWindowsService: %v", statusErr)
+	}
+	if !strings.Contains(out, "Service not installed in Task Scheduler. Run: seek service start") {
+		t.Errorf("output = %q, want the not-installed notice", out)
+	}
+}
+
+func TestStatusLinuxServiceActive(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubBinDir(t, "systemctl")
+
+	var statusErr error
+	out := captureStdout(t, func() { statusErr = statusLinuxService() })
+	if statusErr != nil {
+		t.Fatalf("statusLinuxService: %v", statusErr)
+	}
+	if strings.Contains(out, "not active") {
+		t.Errorf("output = %q, want the active path", out)
+	}
+}
+
+func TestStatusDarwinServiceRunning(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubs := stubBinDir(t, "launchctl")
+	path := plistPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var statusErr error
+	out := captureStdout(t, func() { statusErr = statusDarwinService() })
+	if statusErr != nil {
+		t.Fatalf("statusDarwinService: %v", statusErr)
+	}
+	if !strings.Contains(out, "Service running.") || !strings.Contains(out, "Plist:") || !strings.Contains(out, "Log:") {
+		t.Errorf("output = %q, want the running report with plist and log paths", out)
+	}
+	want := []string{fmt.Sprintf("print gui/%d/%s", os.Getuid(), serviceLabel)}
+	if calls := readCalls(t, stubs, "launchctl"); !slices.Equal(calls, want) {
+		t.Errorf("launchctl calls = %v, want %v", calls, want)
+	}
+}
+
+func TestStatusDarwinServiceInstalledNotRunning(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubBinDir(t, "launchctl")
+	t.Setenv("FAKE_EXIT", "1")
+	path := plistPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var statusErr error
+	out := captureStdout(t, func() { statusErr = statusDarwinService() })
+	if statusErr != nil {
+		t.Fatalf("statusDarwinService: %v", statusErr)
+	}
+	if !strings.Contains(out, "Service installed but not running.") {
+		t.Errorf("output = %q, want the installed-but-not-running report", out)
+	}
+}
+
+func TestStatusDarwinServiceNotInstalled(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubBinDir(t, "launchctl")
+
+	var statusErr error
+	out := captureStdout(t, func() { statusErr = statusDarwinService() })
+	if statusErr != nil {
+		t.Fatalf("statusDarwinService: %v", statusErr)
+	}
+	if !strings.Contains(out, "Service not installed. Run: seek service start") {
+		t.Errorf("output = %q, want the not-installed notice", out)
 	}
 }

@@ -104,13 +104,19 @@ func validateServiceBinaryPath(bin string) error {
 	return nil
 }
 
-// validateServiceUnitPath adds the quote check required by the systemd and
+// validateServiceUnitPath adds the checks required by the systemd and
 // launchd templates, which embed the binary inside a quoted field. Windows
 // paths legitimately contain quotes escaped by escapeWindowsArg, so this
-// stricter rule applies only to the unit/plist platforms.
+// stricter rule applies only to the unit/plist platforms. The percent check
+// is defense in depth: systemd expands specifiers like %h and %s in
+// ExecStart and append: paths, so a hostile-HOME path carrying one could
+// splice system-derived values into the unit.
 func validateServiceUnitPath(bin string) error {
 	if err := validateServiceBinaryPath(bin); err != nil {
 		return err
+	}
+	if i := strings.IndexRune(bin, '%'); i >= 0 {
+		return fmt.Errorf("invalid service binary path %q: contains '%%'", bin)
 	}
 	if strings.ContainsRune(bin, '"') {
 		return fmt.Errorf("invalid service binary path %q: contains a double quote", bin)
@@ -121,16 +127,18 @@ func validateServiceUnitPath(bin string) error {
 // validateServiceLogPath extends the binary rules to the log file the unit
 // templates interpolate. systemd takes the StandardOutput/StandardError
 // append: path verbatim and has no portable escape vocabulary, so those
-// characters are rejected rather than escaped, like the binary checks. The
-// path is derived from the user's home directory, guarding the same
-// hostile-HOME surface. Windows is intentionally untouched: the scheduled
-// task embeds only the binary, never the log path.
+// characters are rejected rather than escaped, like the binary checks — and
+// like validateServiceUnitPath, percent is rejected because systemd expands
+// specifiers in append: paths. The path is derived from the user's home
+// directory, guarding the same hostile-HOME surface. Windows is
+// intentionally untouched: the scheduled task embeds only the binary, never
+// the log path.
 func validateServiceLogPath(path string) error {
 	if err := validateServiceBinaryPath(path); err != nil {
 		return err
 	}
 	if i := strings.IndexFunc(path, func(r rune) bool {
-		return r == '"' || r == '&' || r == '<' || r == '>'
+		return r == '"' || r == '&' || r == '<' || r == '>' || r == '%'
 	}); i >= 0 {
 		return fmt.Errorf("invalid service log path %q: contains %q", path, rune(path[i]))
 	}
@@ -381,113 +389,135 @@ func startDarwinService(bin string, interval int) error {
 func (c *ServiceStopCmd) Run(cfg *config.AppConfig) error {
 	switch runtime.GOOS {
 	case "windows":
-		if err := exec.Command("schtasks", "/Query", "/TN", windowsTask).Run(); err != nil {
-			fmt.Println("Service not installed.")
-			return nil
-		}
-		out, err := exec.Command("schtasks", "/Delete", "/F", "/TN", windowsTask).CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("schtasks delete: %s (%w)", string(out), err)
-		}
-		fmt.Println("Service stopped and removed from Task Scheduler.")
-		return nil
-
+		return stopWindowsService()
 	case "linux":
-		dir := systemdDir()
-		timerPath := filepath.Join(dir, "seek.timer")
-		servicePath := filepath.Join(dir, "seek.service")
-
-		// Join every failure instead of printing success regardless: a
-		// service that could not be disabled or whose units could not be
-		// removed KEEPS RUNNING (review 2026-09-17 L21).
-		var errs []error
-		if out, err := exec.Command("systemctl", "--user", "disable", "--now", "seek.timer").CombinedOutput(); err != nil {
-			errs = append(errs, fmt.Errorf("systemctl disable seek.timer: %s (%w)", string(out), err))
-		}
-		if err := os.Remove(timerPath); err != nil && !os.IsNotExist(err) {
-			errs = append(errs, fmt.Errorf("remove %s: %w", timerPath, err))
-		}
-		if err := os.Remove(servicePath); err != nil && !os.IsNotExist(err) {
-			errs = append(errs, fmt.Errorf("remove %s: %w", servicePath, err))
-		}
-		if err := exec.Command("systemctl", "--user", "daemon-reload").Run(); err != nil {
-			errs = append(errs, fmt.Errorf("systemctl daemon-reload: %w", err))
-		}
-		if err := errors.Join(errs...); err != nil {
-			return err
-		}
-
-		fmt.Println("Service stopped and systemd units removed.")
-		return nil
-
+		return stopLinuxService()
 	case "darwin":
-		path := plistPath()
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			fmt.Println("Service not installed.")
-			return nil
-		}
-
-		out, err := runLaunchctl("bootout", fmt.Sprintf("gui/%d", os.Getuid()), path)
-		if err != nil {
-			if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 3 {
-				// Already not loaded
-			} else {
-				fmt.Printf("  WARN: launchctl bootout: %s\n", string(out))
-			}
-		}
-
-		_ = os.Remove(path)
-		fmt.Println("Service stopped and removed.")
-		return nil
-
+		return stopDarwinService()
 	default:
 		return fmt.Errorf("unsupported operating system: %s", runtime.GOOS)
 	}
 }
 
+// The stop and status paths mirror the start convention of one
+// platform-explicit function per GOOS, so the stub harness can drive every
+// platform's control flow from any test host.
+
+func stopWindowsService() error {
+	if err := exec.Command("schtasks", "/Query", "/TN", windowsTask).Run(); err != nil {
+		fmt.Println("Service not installed.")
+		return nil
+	}
+	out, err := exec.Command("schtasks", "/Delete", "/F", "/TN", windowsTask).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("schtasks delete: %s (%w)", string(out), err)
+	}
+	fmt.Println("Service stopped and removed from Task Scheduler.")
+	return nil
+}
+
+func stopLinuxService() error {
+	dir := systemdDir()
+	timerPath := filepath.Join(dir, "seek.timer")
+	servicePath := filepath.Join(dir, "seek.service")
+
+	// Join every failure instead of printing success regardless: a
+	// service that could not be disabled or whose units could not be
+	// removed KEEPS RUNNING (review 2026-09-17 L21).
+	var errs []error
+	if out, err := exec.Command("systemctl", "--user", "disable", "--now", "seek.timer").CombinedOutput(); err != nil {
+		errs = append(errs, fmt.Errorf("systemctl disable seek.timer: %s (%w)", string(out), err))
+	}
+	if err := os.Remove(timerPath); err != nil && !os.IsNotExist(err) {
+		errs = append(errs, fmt.Errorf("remove %s: %w", timerPath, err))
+	}
+	if err := os.Remove(servicePath); err != nil && !os.IsNotExist(err) {
+		errs = append(errs, fmt.Errorf("remove %s: %w", servicePath, err))
+	}
+	if err := exec.Command("systemctl", "--user", "daemon-reload").Run(); err != nil {
+		errs = append(errs, fmt.Errorf("systemctl daemon-reload: %w", err))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+
+	fmt.Println("Service stopped and systemd units removed.")
+	return nil
+}
+
+func stopDarwinService() error {
+	path := plistPath()
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		fmt.Println("Service not installed.")
+		return nil
+	}
+
+	out, err := runLaunchctl("bootout", fmt.Sprintf("gui/%d", os.Getuid()), path)
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 3 {
+			// Already not loaded
+		} else {
+			fmt.Printf("  WARN: launchctl bootout: %s\n", string(out))
+		}
+	}
+
+	_ = os.Remove(path)
+	fmt.Println("Service stopped and removed.")
+	return nil
+}
+
 func (c *ServiceStatusCmd) Run(cfg *config.AppConfig) error {
 	switch runtime.GOOS {
 	case "windows":
-		out, err := exec.Command("schtasks", "/Query", "/TN", windowsTask, "/FO", "LIST").CombinedOutput()
-		if err != nil {
-			fmt.Println("Service not installed in Task Scheduler. Run: seek service start")
-			return nil
-		}
-		fmt.Println("Service status (Windows Task Scheduler):")
-		fmt.Println(strings.TrimSpace(string(out)))
-		return nil
-
+		return statusWindowsService()
 	case "linux":
-		out, err := exec.Command("systemctl", "--user", "status", "seek.timer").CombinedOutput()
-		if err != nil {
-			fmt.Println("Service not active. Run: seek service start")
-			return nil
-		}
-		fmt.Println(strings.TrimSpace(string(out)))
-		return nil
-
+		return statusLinuxService()
 	case "darwin":
-		path := plistPath()
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			fmt.Println("Service not installed. Run: seek service start")
-			return nil
-		}
-
-		_, err := runLaunchctl("print", fmt.Sprintf("gui/%d/%s", os.Getuid(), serviceLabel))
-		if err != nil {
-			fmt.Println("Service installed but not running.")
-			fmt.Printf("  Plist: %s\n", path)
-			return nil
-		}
-
-		fmt.Println("Service running.")
-		fmt.Printf("  Plist: %s\n", path)
-		fmt.Printf("  Log:   %s\n", logPath())
-		return nil
-
+		return statusDarwinService()
 	default:
 		return fmt.Errorf("unsupported operating system: %s", runtime.GOOS)
 	}
+}
+
+func statusWindowsService() error {
+	out, err := exec.Command("schtasks", "/Query", "/TN", windowsTask, "/FO", "LIST").CombinedOutput()
+	if err != nil {
+		fmt.Println("Service not installed in Task Scheduler. Run: seek service start")
+		return nil
+	}
+	fmt.Println("Service status (Windows Task Scheduler):")
+	fmt.Println(strings.TrimSpace(string(out)))
+	return nil
+}
+
+func statusLinuxService() error {
+	out, err := exec.Command("systemctl", "--user", "status", "seek.timer").CombinedOutput()
+	if err != nil {
+		fmt.Println("Service not active. Run: seek service start")
+		return nil
+	}
+	fmt.Println(strings.TrimSpace(string(out)))
+	return nil
+}
+
+func statusDarwinService() error {
+	path := plistPath()
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		fmt.Println("Service not installed. Run: seek service start")
+		return nil
+	}
+
+	_, err := runLaunchctl("print", fmt.Sprintf("gui/%d/%s", os.Getuid(), serviceLabel))
+	if err != nil {
+		fmt.Println("Service installed but not running.")
+		fmt.Printf("  Plist: %s\n", path)
+		return nil
+	}
+
+	fmt.Println("Service running.")
+	fmt.Printf("  Plist: %s\n", path)
+	fmt.Printf("  Log:   %s\n", logPath())
+	return nil
 }
 
 func runLaunchctl(args ...string) ([]byte, error) {
