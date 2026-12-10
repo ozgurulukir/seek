@@ -20,6 +20,8 @@ from typing import List, Union, Optional
 from fastembed import TextEmbedding
 import uvicorn
 
+from body_limit import BodyLimitMiddleware, max_body_bytes, positive_env_int
+
 def load_config() -> dict[str, Any]:
     """Load seek's user config; environment variables remain overrides."""
     config_path = Path(os.environ.get(
@@ -119,6 +121,18 @@ print(f"Model loaded successfully (dimensions: {model_dim}).")
 
 app = FastAPI(title="Local FastEmbed OpenAI-Compatible Server")
 
+# Mirror the xberg server's request discipline: one bounded body per request
+# so a hostile or buggy local client cannot balloon this process's memory.
+MAX_BODY_BYTES = max_body_bytes("EMBED_SERVER_MAX_BODY_BYTES")
+app.add_middleware(BodyLimitMiddleware, limit=MAX_BODY_BYTES)
+
+# Payload caps with generous headroom over the Go embedding client, which
+# sends DefaultEmbeddingBatchSize chunk-sized texts per request. Both scale
+# with the caller's batch and chunk configuration, so both are
+# env-overridable deployment knobs.
+MAX_INPUT_ITEMS = positive_env_int("EMBED_SERVER_MAX_INPUT_ITEMS", 256)
+MAX_INPUT_CHARS = positive_env_int("EMBED_SERVER_MAX_INPUT_CHARS", 65_536)
+
 class EmbeddingRequest(BaseModel):
     input: Union[str, List[str]]
     model: Optional[str] = None
@@ -151,6 +165,11 @@ def create_embeddings(req: EmbeddingRequest):
     else:
         raise HTTPException(status_code=400, detail="Invalid input format")
 
+    if len(texts) > MAX_INPUT_ITEMS:
+        raise HTTPException(status_code=413, detail=f"input accepts at most {MAX_INPUT_ITEMS} texts")
+    if any(len(text) > MAX_INPUT_CHARS for text in texts):
+        raise HTTPException(status_code=413, detail=f"each input text is limited to {MAX_INPUT_CHARS} characters")
+
     if not texts:
         return {"object": "list", "data": [], "model": DEFAULT_MODEL, "usage": {"prompt_tokens": 0, "total_tokens": 0}}
 
@@ -159,7 +178,10 @@ def create_embeddings(req: EmbeddingRequest):
         embeddings_gen = embedding_model.embed(texts)
         embeddings_list = [emb.tolist() for emb in embeddings_gen]
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Embedding error: {str(e)}")
+        # Details go to the server log only; the response stays free of
+        # exception text (which can carry paths and library internals).
+        print(f"embedding error: {e}")
+        raise HTTPException(status_code=500, detail=f"Embedding error ({type(e).__name__})")
 
     data = [
         {

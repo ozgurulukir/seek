@@ -2,6 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = [
 #   "fastapi",
+#   "pydantic>=2.0.0",
 #   "pyyaml",
 #   "uvicorn",
 #   "yake",
@@ -53,7 +54,14 @@ from pydantic import BaseModel, Field
 
 from tagger import TagPipeline
 
+from body_limit import BodyLimitMiddleware, max_body_bytes, positive_env_int
+
 app = FastAPI(title="seek semantic tag service")
+
+# Mirror the xberg server's request discipline: one bounded body per request
+# so a hostile or buggy local client cannot balloon this process's memory.
+MAX_BODY_BYTES = max_body_bytes("SEMANTIC_MAX_BODY_BYTES")
+app.add_middleware(BodyLimitMiddleware, limit=MAX_BODY_BYTES)
 
 def load_config() -> dict:
     """Load seek's semantic service settings from the user config."""
@@ -137,6 +145,10 @@ pipeline = TagPipeline()
 # Safety caps for the contract.
 MAX_TAGS_HARD_LIMIT = 20
 MAX_CHUNK_CHARS = 50_000
+# Generous headroom over the Go client, which sends at most
+# semanticChunkCap chunks per request; a rejected oversized batch degrades
+# to a WARN on the seek side. Env-overridable like the body cap.
+MAX_CHUNKS = positive_env_int("SEMANTIC_MAX_CHUNKS", 512)
 
 
 class TagChunk(BaseModel):
@@ -144,12 +156,13 @@ class TagChunk(BaseModel):
     text: str = Field(description="Chunk text to tag")
     lang: Optional[str] = Field(
         default=None,
+        max_length=8,
         description="ISO 639-1 hint (e.g. 'tr', 'en'). Omit to run language detection.",
     )
 
 
 class TagRequest(BaseModel):
-    chunks: list[TagChunk]
+    chunks: list[TagChunk] = Field(max_length=MAX_CHUNKS)
     max_tags: int = Field(default=DEFAULT_MAX_TAGS, ge=1, le=MAX_TAGS_HARD_LIMIT)
 
 
@@ -212,9 +225,13 @@ def tag(req: TagRequest) -> TagResponse:
     try:
         results_raw, corpus_lang = pipeline.tag_batch(items, max_tags=req.max_tags)
     except Exception as e:  # pipeline-level failure degrades, never 500
+        # The message flows into seek's WARN logs, so it stays free of
+        # exception text (which can carry paths and library internals);
+        # details go to the server log only.
+        print(f"tagging error: {e}")
         return TagResponse(
             results=[],
-            errors=[TagError(id=-1, message=str(e))],
+            errors=[TagError(id=-1, message=f"tagging failed ({type(e).__name__})")],
             corpus_lang=None,
         )
 

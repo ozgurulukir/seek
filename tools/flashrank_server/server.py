@@ -2,6 +2,7 @@
 # dependencies = [
 #   "flashrank",
 #   "fastapi",
+#   "pydantic>=2.0.0",
 #   "pyyaml",
 #   "uvicorn",
 # ]
@@ -14,12 +15,32 @@ from typing import Any
 from collections.abc import Mapping
 
 from fastapi import FastAPI
-from pydantic import BaseModel
-from typing import List, Optional
+from pydantic import BaseModel, Field
+from typing import Annotated, List, Optional
 from flashrank import Ranker, RerankRequest
 import uvicorn
 
+from body_limit import BodyLimitMiddleware, max_body_bytes, positive_env_int
+
 app = FastAPI(title="Local FlashRank Reranker")
+
+# Mirror the xberg server's request discipline: one bounded body per request
+# so a hostile or buggy local client cannot balloon this process's memory.
+MAX_BODY_BYTES = max_body_bytes("FLASHRANK_MAX_BODY_BYTES")
+app.add_middleware(BodyLimitMiddleware, limit=MAX_BODY_BYTES)
+
+# Payload caps with headroom over what the Go rerank client sends: three
+# times the search limit of chunk-sized documents (title plus content,
+# bounded by chunk.max_size — 1000 bytes by default) and the raw query. The
+# CLI search limit is unbounded and a pasted query can be long, and a cap
+# the client can legitimately exceed fails the search outright — the client
+# never downgrades a requested rerank stage — so the defaults sit far above
+# those shapes, and everything that scales with the caller's configuration
+# is env-overridable. The body cap above is the memory bound; these only
+# bound how much work one request can queue.
+MAX_DOCUMENTS = positive_env_int("FLASHRANK_MAX_DOCUMENTS", 4_096)
+MAX_DOC_CHARS = positive_env_int("FLASHRANK_MAX_DOC_CHARS", 262_144)
+MAX_QUERY_CHARS = 65_536
 
 def load_config() -> dict[str, Any]:
     """Load seek's user config; environment variables remain overrides."""
@@ -109,11 +130,17 @@ if PORT > 65535:
 DEFAULT_TOP_N = positive_int(RERANK_CONFIG.get("top_n", 10), 10)
 ranker = Ranker(model_name=MODEL_NAME)
 
+Document = Annotated[str, Field(max_length=MAX_DOC_CHARS)]
+
+
 class RerankPayload(BaseModel):
     model: Optional[str] = None
-    query: str
-    documents: List[str]
-    top_n: Optional[int] = None
+    query: str = Field(max_length=MAX_QUERY_CHARS)
+    documents: List[Document] = Field(max_length=MAX_DOCUMENTS)
+    # ge=0, not ge=1: third-party clients send top_n: 0 to mean "server
+    # default" (Cohere-style); the handler already falls back to
+    # DEFAULT_TOP_N for non-positive values.
+    top_n: Optional[int] = Field(default=None, ge=0)
 
 @app.post("/rerank")
 @app.post("/v1/rerank")
