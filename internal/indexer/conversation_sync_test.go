@@ -142,7 +142,7 @@ func TestBuildConversationChunksSequencesAndOffsets(t *testing.T) {
 func TestConversationBaseSeqContinuesAppendSequence(t *testing.T) {
 	t.Run("full parse needs no prior state", func(t *testing.T) {
 		idx, _, _ := cleanupTestIndexer(t)
-		if got, err := idx.conversationBaseSeq(nil, 0, "x"); err != nil || got != 0 {
+		if got, err := idx.conversationBaseSeq(testRun(idx), nil, 0, "x"); err != nil || got != 0 {
 			t.Errorf("conversationBaseSeq(nil, 0) = %d, %v; want 0, nil", got, err)
 		}
 	})
@@ -165,7 +165,7 @@ func TestConversationBaseSeqContinuesAppendSequence(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := idx.conversationBaseSeq(doc, 10, path)
+		got, err := idx.conversationBaseSeq(testRun(idx), doc, 10, path)
 		if err != nil {
 			t.Fatalf("conversationBaseSeq: %v", err)
 		}
@@ -176,7 +176,7 @@ func TestConversationBaseSeqContinuesAppendSequence(t *testing.T) {
 
 	t.Run("append with missing document state is an error", func(t *testing.T) {
 		idx, _, _ := cleanupTestIndexer(t)
-		_, err := idx.conversationBaseSeq(nil, 10, "session.jsonl")
+		_, err := idx.conversationBaseSeq(testRun(idx), nil, 10, "session.jsonl")
 		if err == nil || !strings.Contains(err.Error(), "document state is missing") {
 			t.Errorf("err = %v, want 'document state is missing'", err)
 		}
@@ -205,7 +205,7 @@ func TestPruneEmptyConversationBatch(t *testing.T) {
 
 	t.Run("full re-parse with no content deletes the stale document", func(t *testing.T) {
 		idx, db, col, doc := seed(t)
-		if err := idx.pruneEmptyConversationBatch(doc, 0, doc.Path, 200); err != nil {
+		if err := idx.pruneEmptyConversationBatch(testRun(idx), doc, 0, doc.Path, 200); err != nil {
 			t.Fatalf("pruneEmptyConversationBatch: %v", err)
 		}
 		paths, _ := db.ListDocumentPathsContext(context.Background(), col.ID)
@@ -216,7 +216,7 @@ func TestPruneEmptyConversationBatch(t *testing.T) {
 
 	t.Run("append with no new content only records the mtime", func(t *testing.T) {
 		idx, db, _, doc := seed(t)
-		if err := idx.pruneEmptyConversationBatch(doc, 50, doc.Path, 200); err != nil {
+		if err := idx.pruneEmptyConversationBatch(testRun(idx), doc, 50, doc.Path, 200); err != nil {
 			t.Fatalf("pruneEmptyConversationBatch: %v", err)
 		}
 		got, err := db.GetDocumentContext(context.Background(), doc.CollectionID, doc.Path)
@@ -230,7 +230,7 @@ func TestPruneEmptyConversationBatch(t *testing.T) {
 
 	t.Run("unknown document is a no-op", func(t *testing.T) {
 		idx, _, _, _ := seed(t)
-		if err := idx.pruneEmptyConversationBatch(nil, 0, "ghost.jsonl", 200); err != nil {
+		if err := idx.pruneEmptyConversationBatch(testRun(idx), nil, 0, "ghost.jsonl", 200); err != nil {
 			t.Errorf("nil existing must be a no-op, got %v", err)
 		}
 	})
@@ -276,7 +276,7 @@ func TestSyncConversationContentChangeWithUnchangedMtimeReindexes(t *testing.T) 
 	}
 	scanFiles, parseFile, hash := syncConversationFixture(t, idx, col, path)
 
-	if err := idx.syncConversation(col, scanFiles, parseFile, nil); err != nil {
+	if err := idx.syncConversation(testRun(idx), col, scanFiles, parseFile, nil); err != nil {
 		t.Fatal(err)
 	}
 	if res, err := db.SearchFTSContext(context.Background(), `"alpha question"`, 5, nil); err != nil || len(res) != 1 {
@@ -288,7 +288,7 @@ func TestSyncConversationContentChangeWithUnchangedMtimeReindexes(t *testing.T) 
 		t.Fatal(err)
 	}
 	*hash = "hash-v2"
-	if err := idx.syncConversation(col, scanFiles, parseFile, nil); err != nil {
+	if err := idx.syncConversation(testRun(idx), col, scanFiles, parseFile, nil); err != nil {
 		t.Fatal(err)
 	}
 	if res, err := db.SearchFTSContext(context.Background(), `"beta question"`, 5, nil); err != nil || len(res) != 1 {
@@ -327,7 +327,7 @@ func TestSyncConversationAppendCarriesSemanticFields(t *testing.T) {
 	}
 	scanFiles, parseFile, hash := syncConversationFixture(t, idx, col, path)
 
-	if err := idx.syncConversation(col, scanFiles, parseFile, nil); err != nil {
+	if err := idx.syncConversation(testRun(idx), col, scanFiles, parseFile, nil); err != nil {
 		t.Fatal(err)
 	}
 	doc, err := db.GetDocumentContext(context.Background(), col.ID, path)
@@ -346,7 +346,7 @@ func TestSyncConversationAppendCarriesSemanticFields(t *testing.T) {
 	*hash = "hash-v2"
 	fake.response = fakeTagResult("rust", "ownership")
 
-	if err := idx.syncConversation(col, scanFiles, parseFile, nil); err != nil {
+	if err := idx.syncConversation(testRun(idx), col, scanFiles, parseFile, nil); err != nil {
 		t.Fatal(err)
 	}
 	doc, err = db.GetDocumentContext(context.Background(), col.ID, path)
@@ -398,7 +398,7 @@ func TestSyncConversationAppendDropsStaleSemanticFields(t *testing.T) {
 	}
 	scanFiles, parseFile, hash := syncConversationFixture(t, idx, col, path)
 
-	if err := idx.syncConversation(col, scanFiles, parseFile, nil); err != nil {
+	if err := idx.syncConversation(testRun(idx), col, scanFiles, parseFile, nil); err != nil {
 		t.Fatal(err)
 	}
 	doc, err := db.GetDocumentContext(context.Background(), col.ID, path)
@@ -420,7 +420,7 @@ func TestSyncConversationAppendDropsStaleSemanticFields(t *testing.T) {
 		CorpusLang: "en",
 	}
 
-	if err := idx.syncConversation(col, scanFiles, parseFile, nil); err != nil {
+	if err := idx.syncConversation(testRun(idx), col, scanFiles, parseFile, nil); err != nil {
 		t.Fatal(err)
 	}
 	doc, err = db.GetDocumentContext(context.Background(), col.ID, path)
@@ -466,7 +466,7 @@ func TestSyncConversationEmptyAppendRecordsHash(t *testing.T) {
 		return ConversationBatch{SessionID: "s1", Text: strings.Join(kept, "\n")}, nil
 	}
 
-	if err := idx.syncConversation(col, scanFiles, parseFile, nil); err != nil {
+	if err := idx.syncConversation(testRun(idx), col, scanFiles, parseFile, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Append a line the parser ignores; the delta is empty but the hash moves.
@@ -474,7 +474,7 @@ func TestSyncConversationEmptyAppendRecordsHash(t *testing.T) {
 		t.Fatal(err)
 	}
 	hash = "hash-v2"
-	if err := idx.syncConversation(col, scanFiles, parseFile, nil); err != nil {
+	if err := idx.syncConversation(testRun(idx), col, scanFiles, parseFile, nil); err != nil {
 		t.Fatal(err)
 	}
 	doc, err := db.GetDocumentContext(context.Background(), col.ID, path)
@@ -489,7 +489,7 @@ func TestSyncConversationEmptyAppendRecordsHash(t *testing.T) {
 		t.Fatalf("chunks = %+v (%v), want 1", chunks, err)
 	}
 	before := chunks[0].ID
-	if err := idx.syncConversation(col, scanFiles, parseFile, nil); err != nil {
+	if err := idx.syncConversation(testRun(idx), col, scanFiles, parseFile, nil); err != nil {
 		t.Fatal(err)
 	}
 	chunks, err = db.GetChunksWithoutEmbeddingContext(context.Background(), true)
@@ -529,11 +529,12 @@ func TestSyncConversationReportsDroppedImages(t *testing.T) {
 		}, nil
 	}
 
-	if err := idx.syncConversation(col, scanFiles, parseFile, nil); err != nil {
+	run := testRun(idx)
+	if err := idx.syncConversation(run, col, scanFiles, parseFile, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	report := idx.LastReport()
+	report := run.snapshot()
 	if report.Failed != 0 {
 		t.Fatalf("Failed = %d, want 0: a dropped image is not a file failure", report.Failed)
 	}

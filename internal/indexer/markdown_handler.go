@@ -19,13 +19,13 @@ func (idx *Indexer) syncMarkdown(run *syncRun, col *store.Collection) error {
 		diskPaths[f.Path] = true
 	}
 	if len(scanIssues) == 0 {
-		if _, err := idx.safeCleanupOrphans(col, diskPaths, "documents"); err != nil {
+		if _, err := idx.safeCleanupOrphans(run, col, diskPaths, "documents"); err != nil {
 			return fmt.Errorf("cleanup markdown documents: %w", err)
 		}
 	} else {
 		for _, issue := range scanIssues {
-			idx.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
-			idx.recordFailure(issue.Path, "scan", issue.Err)
+			run.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
+			run.recordFailure(issue.Path, "scan", issue.Err)
 		}
 	}
 
@@ -35,7 +35,7 @@ func (idx *Indexer) syncMarkdown(run *syncRun, col *store.Collection) error {
 		if err := run.ctx.Err(); err != nil {
 			return err
 		}
-		_, unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
+		_, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 		if err != nil {
 			return fmt.Errorf("markdown skip check %s: %w", f.Path, err)
 		}
@@ -55,18 +55,18 @@ func (idx *Indexer) syncMarkdown(run *syncRun, col *store.Collection) error {
 			LineCount:    f.LineCount,
 			FTSContent:   f.Content,
 			Chunks:       mdChunks,
-			FastFields:   idx.enricher.Enrich(run.ctx, col.Type, f.Path, f.Metadata, mdChunks),
+			FastFields:   idx.enricher.Enrich(run, col.Type, f.Path, f.Metadata, mdChunks),
 		})
 		if err != nil {
-			idx.warnf("  WARN: index %s: %v\n", f.Path, err)
-			idx.recordFailure(f.Path, "persistence", err)
+			run.warnf("  WARN: index %s: %v\n", f.Path, err)
+			run.recordFailure(f.Path, "persistence", err)
 			failed++
 			continue
 		}
 		indexed++
 	}
 
-	idx.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
+	run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
 	run.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)
 	if failed > 0 {
 		run.log.Printf(", %d failed", failed)

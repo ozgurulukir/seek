@@ -31,19 +31,15 @@ func (l defaultLogger) Printf(format string, v ...interface{}) {
 }
 
 type Indexer struct {
-	cfg      *config.AppConfig
-	db       *store.Store
-	writer   IndexWriter
-	log      Logger
-	ctxValue context.Context
-	// mu guards the instance-level mutable state below (logger, report
-	// accounting and the lazily resolved semantic caches). Sync runs
+	cfg    *config.AppConfig
+	db     *store.Store
+	writer IndexWriter
+	log    Logger
+	// mu guards the lazily resolved semantic caches below. Sync runs
 	// sequentially today; the lock keeps a future parallel sync/backfill on
-	// one shared Indexer from silently racing (review 2026-09-17 L12). The
-	// logger is guarded because WithLogger is called per-operation, not just
-	// at composition time.
+	// one shared Indexer from silently racing on the memoized provider
+	// resolution (review 2026-09-17 L12).
 	mu       sync.Mutex
-	report   SyncReport
 	resolver ExtractorResolver
 	// sem* cache the resolved semantic provider. Resolution (offline gate +
 	// one health check) happens at most once per indexer instance; handlers
@@ -75,7 +71,6 @@ func NewWithDependencies(cfg *config.AppConfig, db *store.Store, resolver Extrac
 		db:       db,
 		writer:   writer,
 		log:      defaultLogger{},
-		ctxValue: context.Background(),
 		resolver: resolver,
 	}
 	idx.enricher = &indexerEnricher{idx: idx}
@@ -86,13 +81,6 @@ func NewWithDependencies(cfg *config.AppConfig, db *store.Store, resolver Extrac
 // need to know how the composition root obtains extractors.
 func (idx *Indexer) WithExtractorResolver(resolver ExtractorResolver) *Indexer {
 	idx.resolver = resolver
-	return idx
-}
-
-// WithIndexWriter injects the transactional persistence seam used by all
-// format handlers. The default writer is the Store passed to New.
-func (idx *Indexer) WithIndexWriter(writer IndexWriter) *Indexer {
-	idx.writer = writer
 	return idx
 }
 
@@ -188,37 +176,19 @@ func NewExtractor(cfg *config.AppConfig, backend string) (extractor.Extractor, e
 	}
 }
 
-// WithContext attaches the caller-owned cancellation context to disk,
-// extraction, and persistence work performed by this indexer.
-func (idx *Indexer) WithContext(ctx context.Context) *Indexer {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	idx.mu.Lock()
-	idx.ctxValue = ctx
-	idx.mu.Unlock()
-	return idx
-}
-
-func (idx *Indexer) ctx() context.Context {
-	idx.mu.Lock()
-	ctx := idx.ctxValue
-	idx.mu.Unlock()
-	if ctx == nil {
-		return context.Background()
-	}
-	return ctx
-}
-
 // syncRun carries the per-operation state one sync pass needs: its caller
-// context, logger, and persistence writer. It is constructed once per sync at
-// the dispatch entry (SyncCollectionWithReport) and travels through
-// HandlerDeps, so handlers read these values from the run instead of the
-// shared Indexer instance.
+// context, logger, persistence writer, and report accounting. It is
+// constructed once per sync at the dispatch entry (SyncCollectionWithReport)
+// and travels through HandlerDeps, so handlers read every per-operation value
+// from the run instead of the shared Indexer instance. The Indexer keeps only
+// config-level state (config, store, writer, logger, extractor resolver, and
+// the memoized semantic caches).
 type syncRun struct {
+	idx    *Indexer
 	ctx    context.Context
 	log    Logger
 	writer IndexWriter
+	report SyncReport
 }
 
 // newRun builds a syncRun for one operation. A nil log inherits the
@@ -237,9 +207,58 @@ func (idx *Indexer) newRun(ctx context.Context, log Logger) *syncRun {
 	if log == nil {
 		log = defaultLogger{}
 	}
-	return &syncRun{ctx: ctx, log: log, writer: writer}
+	return &syncRun{idx: idx, ctx: ctx, log: log, writer: writer}
 }
 
+func (run *syncRun) warnf(format string, v ...interface{}) {
+	run.report.Warnings++
+	run.log.Printf(format, v...)
+}
+
+// warnExtraction logs the non-fatal warnings an extractor attached to a
+// successful Result (e.g. per-page OCR failures on scanned PDFs). Each one
+// counts toward the sync summary so partial extraction stays visible.
+func (run *syncRun) warnExtraction(path string, res extractor.Result) {
+	for _, w := range res.Warnings {
+		run.warnf("  WARN: extract %s: %s\n", path, w)
+	}
+}
+
+func (run *syncRun) addReport(report SyncReport) {
+	run.report.add(report)
+}
+
+func (run *syncRun) addSyncFailure(path, kind, errMsg string) {
+	run.report.Errors = append(run.report.Errors, SyncFailure{Path: path, Kind: kind, Error: errMsg})
+}
+
+func (run *syncRun) recordFailure(path, kind string, err error) {
+	if err == nil {
+		return
+	}
+	run.addSyncFailure(path, kind, err.Error())
+}
+
+// failFile is the per-file failure path shared by the conversation sync
+// loop: one WARN line (counted toward the sync summary) plus one
+// SyncReport.Errors entry. Callers count the file as failed and continue.
+func (run *syncRun) failFile(path, kind, stage string, err error) {
+	run.warnf("  WARN: %s %s: %v\n", stage, path, err)
+	run.recordFailure(path, kind, err)
+}
+
+// snapshot returns a copy of the run's report so callers cannot observe later
+// mutation of the Errors slice.
+func (run *syncRun) snapshot() SyncReport {
+	report := run.report
+	report.Errors = append([]SyncFailure(nil), report.Errors...)
+	return report
+}
+
+// WithLogger injects the logger used for sync progress and WARN lines.
+// Construction-time wiring: the composition root (and tests silencing noise)
+// set it once; per-operation logging goes through the syncRun built from this
+// logger at the sync entry.
 func (idx *Indexer) WithLogger(l Logger) *Indexer {
 	if l == nil {
 		l = defaultLogger{}
@@ -250,59 +269,6 @@ func (idx *Indexer) WithLogger(l Logger) *Indexer {
 	return idx
 }
 
-func (idx *Indexer) warnf(format string, v ...interface{}) {
-	idx.mu.Lock()
-	idx.report.Warnings++
-	log := idx.log
-	idx.mu.Unlock()
-	log.Printf(format, v...)
-}
-
-// warnExtraction logs the non-fatal warnings an extractor attached to a
-// successful Result (e.g. per-page OCR failures on scanned PDFs). Each one
-// counts toward the sync summary so partial extraction stays visible.
-func (idx *Indexer) warnExtraction(path string, res extractor.Result) {
-	for _, w := range res.Warnings {
-		idx.warnf("  WARN: extract %s: %s\n", path, w)
-	}
-}
-
-func (idx *Indexer) addReport(report SyncReport) {
-	idx.mu.Lock()
-	idx.report.add(report)
-	idx.mu.Unlock()
-}
-
-func (idx *Indexer) addSyncFailure(path, kind, errMsg string) {
-	idx.mu.Lock()
-	idx.report.Errors = append(idx.report.Errors, SyncFailure{Path: path, Kind: kind, Error: errMsg})
-	idx.mu.Unlock()
-}
-
-func (idx *Indexer) recordFailure(path, kind string, err error) {
-	if err == nil {
-		return
-	}
-	idx.addSyncFailure(path, kind, err.Error())
-}
-
-// failFile is the per-file failure path shared by the conversation sync
-// loop: one WARN line (counted toward the sync summary) plus one
-// SyncReport.Errors entry. Callers count the file as failed and continue.
-func (idx *Indexer) failFile(path, kind, stage string, err error) {
-	idx.warnf("  WARN: %s %s: %v\n", stage, path, err)
-	idx.recordFailure(path, kind, err)
-}
-
-// LastReport returns a snapshot of the most recent collection sync report.
-func (idx *Indexer) LastReport() SyncReport {
-	idx.mu.Lock()
-	report := idx.report
-	idx.mu.Unlock()
-	report.Errors = append([]SyncFailure(nil), report.Errors...)
-	return report
-}
-
 func (idx *Indexer) SyncCollection(col *store.Collection) error {
 	return idx.SyncCollectionContext(context.Background(), col)
 }
@@ -311,41 +277,34 @@ func (idx *Indexer) SyncCollection(col *store.Collection) error {
 // context. The compatibility method above keeps existing command/test call
 // sites source-compatible during the runtime migration.
 func (idx *Indexer) SyncCollectionContext(ctx context.Context, col *store.Collection) error {
-	_, err := idx.SyncCollectionWithReport(ctx, col)
+	_, err := idx.SyncCollectionWithReport(ctx, col, nil)
 	return err
 }
 
 // SyncCollectionWithReport syncs one collection and returns structured
-// accounting alongside the compatibility error result.
-func (idx *Indexer) SyncCollectionWithReport(ctx context.Context, col *store.Collection) (SyncReport, error) {
-	idx.mu.Lock()
-	idx.report = SyncReport{}
+// accounting alongside the compatibility error result. The log carries the
+// caller's logger for this pass (nil inherits the instance logger); the
+// context, writer, and report accounting travel on the per-pass syncRun.
+func (idx *Indexer) SyncCollectionWithReport(ctx context.Context, col *store.Collection, log Logger) (SyncReport, error) {
 	if col == nil {
-		idx.report.Failed++
-		idx.report.Errors = append(idx.report.Errors, SyncFailure{Kind: "invalid_collection", Error: "nil collection"})
-		idx.mu.Unlock()
-		return idx.LastReport(), fmt.Errorf("sync collection: nil collection")
+		report := SyncReport{Failed: 1}
+		report.Errors = append(report.Errors, SyncFailure{Kind: "invalid_collection", Error: "nil collection"})
+		return report, fmt.Errorf("sync collection: nil collection")
 	}
-	idx.report.Collection = col.Name
-	idx.mu.Unlock()
-	idx.WithContext(ctx)
-	run := idx.newRun(ctx, idx.log)
+	run := idx.newRun(ctx, log)
+	run.report.Collection = col.Name
 	h, ok := syncHandlers[col.Type]
 	if !ok {
-		idx.addSyncFailure("", "unsupported_collection", fmt.Sprintf("unknown collection type: %s", col.Type))
-		idx.mu.Lock()
-		idx.report.Unsupported++
-		idx.mu.Unlock()
-		return idx.LastReport(), fmt.Errorf("unknown collection type: %s", col.Type)
+		run.addSyncFailure("", "unsupported_collection", fmt.Sprintf("unknown collection type: %s", col.Type))
+		run.report.Unsupported++
+		return run.snapshot(), fmt.Errorf("unknown collection type: %s", col.Type)
 	}
 	err := h.Sync(run.ctx, &HandlerDeps{Indexer: idx, Run: run}, col)
 	if err != nil {
-		idx.mu.Lock()
-		idx.report.Failed++
-		idx.mu.Unlock()
-		idx.addSyncFailure("", "collection", err.Error())
+		run.report.Failed++
+		run.addSyncFailure("", "collection", err.Error())
 	}
-	return idx.LastReport(), err
+	return run.snapshot(), err
 }
 
 // ConversationBatch is the normalized output of Claude/Codex parsers. The
@@ -365,6 +324,7 @@ type ConversationBatch struct {
 
 // syncConversation abstracts the heavily duplicated logic between Claude and Codex
 func (idx *Indexer) syncConversation(
+	run *syncRun,
 	col *store.Collection,
 	scanFiles func() ([]source.ConversationFile, []source.ScanIssue, error),
 	parseFile func(path string, fromLine int) (ConversationBatch, error),
@@ -375,15 +335,15 @@ func (idx *Indexer) syncConversation(
 		return err
 	}
 	for _, issue := range scanIssues {
-		idx.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
-		idx.recordFailure(issue.Path, "scan", issue.Err)
+		run.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
+		run.recordFailure(issue.Path, "scan", issue.Err)
 	}
 
 	diskPaths := make(map[string]bool, len(files))
 	for _, f := range files {
 		diskPaths[f.Path] = true
 	}
-	if _, err := idx.safeCleanupOrphans(col, diskPaths, "conversations"); err != nil {
+	if _, err := idx.safeCleanupOrphans(run, col, diskPaths, "conversations"); err != nil {
 		return fmt.Errorf("cleanup conversations: %w", err)
 	}
 
@@ -391,7 +351,7 @@ func (idx *Indexer) syncConversation(
 	failed += len(scanIssues)
 
 	for _, f := range files {
-		if err := idx.ctx().Err(); err != nil {
+		if err := run.ctx.Err(); err != nil {
 			return err
 		}
 		// Skip on content hash, not mtime alone: an in-place edit that keeps
@@ -399,9 +359,9 @@ func (idx *Indexer) syncConversation(
 		// stored mtime for genuinely unchanged files so cursors stay fresh,
 		// and hands back the loaded document so the delta path below never
 		// re-fetches the same row.
-		existing, unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
+		existing, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 		if err != nil {
-			idx.failFile(f.Path, "persistence", "skip check", err)
+			run.failFile(f.Path, "persistence", "skip check", err)
 			failed++
 			continue
 		}
@@ -410,9 +370,9 @@ func (idx *Indexer) syncConversation(
 			continue
 		}
 
-		lineCount, err := source.CountLinesContext(idx.ctx(), f.Path)
+		lineCount, err := source.CountLinesContext(run.ctx, f.Path)
 		if err != nil {
-			idx.failFile(f.Path, "scan", "count lines", err)
+			run.failFile(f.Path, "scan", "count lines", err)
 			failed++
 			continue
 		}
@@ -429,7 +389,7 @@ func (idx *Indexer) syncConversation(
 
 		batch, err := parseFile(f.Path, fromLine)
 		if err != nil {
-			idx.failFile(f.Path, "scan", "parse", err)
+			run.failFile(f.Path, "scan", "parse", err)
 			failed++
 			continue
 		}
@@ -440,20 +400,20 @@ func (idx *Indexer) syncConversation(
 		// file as failed.
 		if len(batch.ImageIssues) > 0 {
 			dropErr := droppedImageError(batch.ImageIssues)
-			idx.warnf("  WARN: images %s: %v\n", f.Path, dropErr)
-			idx.recordFailure(f.Path, "images", dropErr)
+			run.warnf("  WARN: images %s: %v\n", f.Path, dropErr)
+			run.recordFailure(f.Path, "images", dropErr)
 		}
 
 		if batch.Text == "" && len(batch.Images) == 0 {
-			if err := idx.pruneEmptyConversationBatch(existing, fromLine, f.Path, f.Mtime); err != nil {
+			if err := idx.pruneEmptyConversationBatch(run, existing, fromLine, f.Path, f.Mtime); err != nil {
 				return err
 			}
 			// An append that carried no parseable content still changed the
 			// file's bytes. Record the new hash too, or the hash-based skip
 			// would re-parse this file on every subsequent sync.
 			if existing != nil && fromLine > 0 {
-				if err := idx.db.UpdateDocumentContentHashAndLineCountContext(idx.ctx(), existing.ID, f.ContentHash, lineCount); err != nil {
-					idx.failFile(f.Path, "persistence", "update content hash", err)
+				if err := idx.db.UpdateDocumentContentHashAndLineCountContext(run.ctx, existing.ID, f.ContentHash, lineCount); err != nil {
+					run.failFile(f.Path, "persistence", "update content hash", err)
 					failed++
 					continue
 				}
@@ -468,10 +428,10 @@ func (idx *Indexer) syncConversation(
 		// previous sync and their line spans must be offset into the full
 		// file — the parser only saw lines after fromLine, so both its
 		// chunk text and its line numbers are relative to the delta.
-		baseSeq, err := idx.conversationBaseSeq(existing, fromLine, f.Path)
+		baseSeq, err := idx.conversationBaseSeq(run, existing, fromLine, f.Path)
 		if err != nil {
-			idx.warnf("  WARN: %v\n", err)
-			idx.recordFailure(f.Path, "persistence", err)
+			run.warnf("  WARN: %v\n", err)
+			run.recordFailure(f.Path, "persistence", err)
 			failed++
 			continue
 		}
@@ -496,41 +456,41 @@ func (idx *Indexer) syncConversation(
 		// and the fingerprint below tracks the full content.
 		enrichChunks := indexChunks
 		if fromLine > 0 && text != "" {
-			prior, loadErr := idx.db.ListChunksForDocumentContext(idx.ctx(), existing.ID)
+			prior, loadErr := idx.db.ListChunksForDocumentContext(run.ctx, existing.ID)
 			if loadErr != nil {
-				idx.failFile(f.Path, "persistence", "load chunks", loadErr)
+				run.failFile(f.Path, "persistence", "load chunks", loadErr)
 				failed++
 				continue
 			}
 			enrichChunks = append(prior, indexChunks...)
 		}
 		if text != "" {
-			request.FastFields = idx.enricher.Enrich(idx.ctx(), col.Type, f.Path, nil, enrichChunks)
+			request.FastFields = idx.enricher.Enrich(run, col.Type, f.Path, nil, enrichChunks)
 		}
-		docID, err := idx.writeConversationDocument(request, fromLine)
+		docID, err := idx.writeConversationDocument(run, request, fromLine)
 		if err != nil {
-			idx.failFile(f.Path, "persistence", "index", err)
+			run.failFile(f.Path, "persistence", "index", err)
 			failed++
 			continue
 		}
 		if text != "" {
-			if err := idx.recordSemanticSyncState(idx.ctx(), col.Type, docID, request.FastFields, enrichChunks); err != nil {
-				idx.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
+			if err := idx.recordSemanticSyncState(run, col.Type, docID, request.FastFields, enrichChunks); err != nil {
+				run.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
 			}
 		}
 
 		indexed++
 	}
 
-	idx.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
-	idx.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)
+	run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
+	run.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)
 	if totalImages > 0 {
-		idx.log.Printf(", %d images", totalImages)
+		run.log.Printf(", %d images", totalImages)
 	}
 	if failed > 0 {
-		idx.log.Printf(", %d failed", failed)
+		run.log.Printf(", %d failed", failed)
 	}
-	idx.log.Printf("\n")
+	run.log.Printf("\n")
 	return nil
 }
 
@@ -575,17 +535,17 @@ func conversationTitle(path string, batch ConversationBatch, fromLine int, getTi
 // remove the stale document so its FTS entry and chunks go with it,
 // mirroring deleted files. An append that produced no new content only
 // records the mtime so subsequent syncs skip the file without re-parsing.
-func (idx *Indexer) pruneEmptyConversationBatch(existing *store.Document, fromLine int, path string, mtime float64) error {
+func (idx *Indexer) pruneEmptyConversationBatch(run *syncRun, existing *store.Document, fromLine int, path string, mtime float64) error {
 	if existing == nil {
 		return nil
 	}
 	if fromLine == 0 {
-		if err := idx.db.DeleteDocumentContext(idx.ctx(), existing.ID); err != nil {
+		if err := idx.db.DeleteDocumentContext(run.ctx, existing.ID); err != nil {
 			return fmt.Errorf("delete empty document %s: %w", path, err)
 		}
 		return nil
 	}
-	if err := idx.db.UpdateDocumentMtimeContext(idx.ctx(), existing.ID, mtime); err != nil {
+	if err := idx.db.UpdateDocumentMtimeContext(run.ctx, existing.ID, mtime); err != nil {
 		return fmt.Errorf("update mtime %s: %w", path, err)
 	}
 	return nil
@@ -595,14 +555,14 @@ func (idx *Indexer) pruneEmptyConversationBatch(existing *store.Document, fromLi
 // from. A missing prior document state (the row vanished since the mtime
 // check) is an error, not a silent full re-parse: the delta text must not
 // be written under a wrong sequence numbering.
-func (idx *Indexer) conversationBaseSeq(existing *store.Document, fromLine int, path string) (int, error) {
+func (idx *Indexer) conversationBaseSeq(run *syncRun, existing *store.Document, fromLine int, path string) (int, error) {
 	if fromLine == 0 {
 		return 0, nil
 	}
 	if existing == nil {
 		return 0, fmt.Errorf("append %s: document state is missing", path)
 	}
-	ms, err := idx.db.MaxChunkSeqContext(idx.ctx(), existing.ID)
+	ms, err := idx.db.MaxChunkSeqContext(run.ctx, existing.ID)
 	if err != nil {
 		return 0, fmt.Errorf("chunk seq %s: %w", path, err)
 	}
@@ -648,11 +608,11 @@ func buildConversationChunks(batch ConversationBatch, baseSeq, fromLine, maxSize
 // writeConversationDocument persists a conversation document: a full parse
 // replaces the document wholesale (FTS, chunks, fast fields); an append
 // extends it without touching existing chunks.
-func (idx *Indexer) writeConversationDocument(request store.DocumentIndex, fromLine int) (int64, error) {
+func (idx *Indexer) writeConversationDocument(run *syncRun, request store.DocumentIndex, fromLine int) (int64, error) {
 	if fromLine == 0 {
-		return idx.writer.UpsertAndReplaceIndex(idx.ctx(), request)
+		return run.writer.UpsertAndReplaceIndex(run.ctx, request)
 	}
-	return idx.writer.UpsertAndAppendIndex(idx.ctx(), request)
+	return run.writer.UpsertAndAppendIndex(run.ctx, request)
 }
 
 // cleanupOrphans deletes every document of colID whose path is not in
@@ -660,13 +620,13 @@ func (idx *Indexer) writeConversationDocument(request store.DocumentIndex, fromL
 // The returned error comes from ListDocumentPaths; callers that treat
 // cleanup as best-effort may ignore it (removed is 0 then). label is used
 // in the log line "Removed %d stale <label>"; an empty label disables logging.
-func (idx *Indexer) cleanupOrphans(colID int64, livePaths map[string]bool, label string) (int, error) {
-	removed, err := idx.db.DeleteOrphansContext(idx.ctx(), colID, livePaths)
+func (idx *Indexer) cleanupOrphans(run *syncRun, colID int64, livePaths map[string]bool, label string) (int, error) {
+	removed, err := idx.db.DeleteOrphansContext(run.ctx, colID, livePaths)
 	if err != nil {
 		return 0, err
 	}
 	if removed > 0 && label != "" {
-		idx.log.Printf("  Removed %d stale %s\n", removed, label)
+		run.log.Printf("  Removed %d stale %s\n", removed, label)
 	}
 	return removed, nil
 }
@@ -680,21 +640,21 @@ func (idx *Indexer) cleanupOrphans(colID int64, livePaths map[string]bool, label
 // of-dir root, which are the cases where an empty scan is suspicious. A nil
 // livePaths keeps the explicit full-purge semantics of cleanupOrphans (used by
 // reindex).
-func (idx *Indexer) safeCleanupOrphans(col *store.Collection, livePaths map[string]bool, label string) (int, error) {
+func (idx *Indexer) safeCleanupOrphans(run *syncRun, col *store.Collection, livePaths map[string]bool, label string) (int, error) {
 	// Explicit full purge (e.g. reindex): keep the old behaviour.
 	if livePaths == nil {
-		return idx.cleanupOrphans(col.ID, nil, label)
+		return idx.cleanupOrphans(run, col.ID, nil, label)
 	}
 	info, err := os.Stat(col.Path)
 	if err != nil {
-		idx.warnf("  WARN: skipping orphan cleanup for %q: scan root unavailable: %v\n", col.Name, err)
+		run.warnf("  WARN: skipping orphan cleanup for %q: scan root unavailable: %v\n", col.Name, err)
 		return 0, nil
 	}
 	if !info.IsDir() {
-		idx.warnf("  WARN: skipping orphan cleanup for %q: scan root is not a directory: %s\n", col.Name, col.Path)
+		run.warnf("  WARN: skipping orphan cleanup for %q: scan root is not a directory: %s\n", col.Name, col.Path)
 		return 0, nil
 	}
-	return idx.cleanupOrphans(col.ID, livePaths, label)
+	return idx.cleanupOrphans(run, col.ID, livePaths, label)
 }
 
 func toIndexChunks(chunks []chunk.Chunk, withLines bool) []store.IndexChunk {
@@ -710,11 +670,11 @@ func toIndexChunks(chunks []chunk.Chunk, withLines bool) []store.IndexChunk {
 	return out
 }
 
-func (idx *Indexer) cleanupStaleCodeDocuments(col *store.Collection, files []source.CodeFileInfo) error {
+func (idx *Indexer) cleanupStaleCodeDocuments(run *syncRun, col *store.Collection, files []source.CodeFileInfo) error {
 	diskPaths := make(map[string]bool, len(files))
 	for _, f := range files {
 		diskPaths[f.Path] = true
 	}
-	_, err := idx.safeCleanupOrphans(col, diskPaths, "documents")
+	_, err := idx.safeCleanupOrphans(run, col, diskPaths, "documents")
 	return err
 }

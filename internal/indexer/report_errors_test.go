@@ -138,13 +138,12 @@ func TestFileSyncPersistenceFailuresRecordedInReport(t *testing.T) {
 					return 0, boom
 				},
 			}
-			idx := New(cfg, db).WithLogger(nopLogger{}).WithIndexWriter(writer)
+			idx := NewWithDependencies(cfg, db, NewConfigExtractorResolver(cfg), writer).WithLogger(nopLogger{})
 
-			if err := idx.SyncCollection(col); err != nil {
-				t.Fatalf("SyncCollection: %v", err)
+			report, err := idx.SyncCollectionWithReport(context.Background(), col, nil)
+			if err != nil {
+				t.Fatalf("SyncCollectionWithReport: %v", err)
 			}
-
-			report := idx.LastReport()
 			if report.Failed != 1 {
 				t.Fatalf("report.Failed = %d, want 1", report.Failed)
 			}

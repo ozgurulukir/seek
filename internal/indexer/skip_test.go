@@ -1,12 +1,20 @@
 package indexer
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 
 	"github.com/ozgurulukir/seek/internal/store"
 	"github.com/ozgurulukir/seek/internal/store/storetest"
 )
+
+// testRun builds a bare background-context run for tests that call the
+// per-operation helpers directly. The logger is inherited from the instance
+// so tests that install a capture logger still see the lines.
+func testRun(idx *Indexer) *syncRun {
+	return idx.newRun(context.Background(), nil)
+}
 
 func skipTestIndexer(t *testing.T) (*Indexer, *store.Store, *store.Collection) {
 	t.Helper()
@@ -28,7 +36,7 @@ func skipTestIndexer(t *testing.T) (*Indexer, *store.Store, *store.Collection) {
 
 func TestSkipUnchangedMissingDocument(t *testing.T) {
 	idx, _, col := skipTestIndexer(t)
-	existing, unchanged, err := idx.skipUnchanged(col, "doc.md", "hash1", 100)
+	existing, unchanged, err := idx.skipUnchanged(testRun(idx), col, "doc.md", "hash1", 100)
 	if err != nil {
 		t.Fatalf("missing document must not error: %v", err)
 	}
@@ -46,7 +54,7 @@ func TestSkipUnchangedHashMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	existing, unchanged, err := idx.skipUnchanged(col, "doc.md", "hash2", 100)
+	existing, unchanged, err := idx.skipUnchanged(testRun(idx), col, "doc.md", "hash2", 100)
 	if err != nil {
 		t.Fatalf("hash mismatch must not error: %v", err)
 	}
@@ -65,7 +73,7 @@ func TestSkipUnchangedRefreshesMtime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	existing, unchanged, err := idx.skipUnchanged(col, "doc.md", "hash1", 200)
+	existing, unchanged, err := idx.skipUnchanged(testRun(idx), col, "doc.md", "hash1", 200)
 	if err != nil {
 		t.Fatalf("unchanged document must not error: %v", err)
 	}
@@ -75,7 +83,7 @@ func TestSkipUnchangedRefreshesMtime(t *testing.T) {
 	if existing == nil || existing.ID != docID {
 		t.Errorf("existing = %+v, want the stored row %d", existing, docID)
 	}
-	doc, err := db.GetDocumentByIDContext(idx.ctx(), docID)
+	doc, err := db.GetDocumentByIDContext(context.Background(), docID)
 	if err != nil {
 		t.Fatal(err)
 	}

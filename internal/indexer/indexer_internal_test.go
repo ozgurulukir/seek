@@ -137,7 +137,7 @@ func TestSafeCleanupOrphansNilPurges(t *testing.T) {
 	idx, db, col := cleanupTestIndexer(t)
 	seedDoc(t, db, col, filepath.Join(col.Path, "stale.md"))
 
-	removed, err := idx.safeCleanupOrphans(col, nil, "documents")
+	removed, err := idx.safeCleanupOrphans(testRun(idx), col, nil, "documents")
 	if err != nil {
 		t.Fatalf("nil livePaths: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestSafeCleanupOrphansMissingRootPreserves(t *testing.T) {
 	// Simulate an unmounted/renamed scan root: path no longer exists.
 	col.Path = filepath.Join(col.Path, "gone")
 
-	removed, err := idx.safeCleanupOrphans(col, map[string]bool{}, "documents")
+	removed, err := idx.safeCleanupOrphans(testRun(idx), col, map[string]bool{}, "documents")
 	if err != nil {
 		t.Fatalf("missing root: %v", err)
 	}
@@ -183,7 +183,7 @@ func TestSafeCleanupOrphansEmptyScanPurges(t *testing.T) {
 	// Source files are the source of truth: a legitimate empty scan of an
 	// existing directory (e.g. the user deleted every file) must purge so the
 	// index reflects the deletion.
-	removed, err := idx.safeCleanupOrphans(col, map[string]bool{}, "documents")
+	removed, err := idx.safeCleanupOrphans(testRun(idx), col, map[string]bool{}, "documents")
 	if err != nil {
 		t.Fatalf("empty scan: %v", err)
 	}
@@ -203,7 +203,7 @@ func TestSafeCleanupOrphansRemovesOrphans(t *testing.T) {
 	seedDoc(t, db, col, live)
 	seedDoc(t, db, col, stale)
 
-	removed, err := idx.safeCleanupOrphans(col, map[string]bool{live: true}, "documents")
+	removed, err := idx.safeCleanupOrphans(testRun(idx), col, map[string]bool{live: true}, "documents")
 	if err != nil {
 		t.Fatalf("normal cleanup: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestSafeCleanupOrphansFileRootPreserves(t *testing.T) {
 	var logBuf string
 	idx.WithLogger(captureLogger{&logBuf})
 
-	removed, err := idx.safeCleanupOrphans(col, map[string]bool{}, "documents")
+	removed, err := idx.safeCleanupOrphans(testRun(idx), col, map[string]bool{}, "documents")
 	if err != nil {
 		t.Fatalf("file root: %v", err)
 	}
@@ -308,9 +308,6 @@ func TestNewWithDependencies(t *testing.T) {
 	}
 	if idx.log == nil {
 		t.Error("expected non-nil default log")
-	}
-	if idx.ctxValue == nil {
-		t.Error("expected non-nil default ctxValue")
 	}
 	if idx.enricher == nil {
 		t.Error("expected non-nil default enricher")

@@ -16,8 +16,8 @@ import (
 // when the file is unchanged and can be skipped; a nil error with a nil
 // document and unchanged=false means the file is new and must be re-indexed;
 // any other load error is a persistence failure that aborts the sync pass.
-func (idx *Indexer) skipUnchanged(col *store.Collection, path, contentHash string, mtime float64) (*store.Document, bool, error) {
-	existing, err := idx.db.GetDocumentContext(idx.ctx(), col.ID, path)
+func (idx *Indexer) skipUnchanged(run *syncRun, col *store.Collection, path, contentHash string, mtime float64) (*store.Document, bool, error) {
+	existing, err := idx.db.GetDocumentContext(run.ctx, col.ID, path)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -28,7 +28,7 @@ func (idx *Indexer) skipUnchanged(col *store.Collection, path, contentHash strin
 		return existing, false, nil
 	}
 	if existing.Mtime != mtime {
-		if err := idx.db.UpdateDocumentMtimeContext(idx.ctx(), existing.ID, mtime); err != nil {
+		if err := idx.db.UpdateDocumentMtimeContext(run.ctx, existing.ID, mtime); err != nil {
 			return existing, false, fmt.Errorf("update document mtime for %s: %w", path, err)
 		}
 	}

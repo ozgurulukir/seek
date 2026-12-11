@@ -31,7 +31,7 @@ func (idx *Indexer) syncParserDef(run *syncRun, col *store.Collection) error {
 	var since time.Time
 	if reindex {
 		run.log.Printf("  Parser %q version changed: %d → %d (full reindex)\n", col.ParserName, col.ParserVersion, version.Version)
-		if err := idx.reindexParserCollection(col); err != nil {
+		if err := idx.reindexParserCollection(run, col); err != nil {
 			return fmt.Errorf("reindex: %w", err)
 		}
 		if err := idx.db.UpdateCollectionParserVersionContext(run.ctx, col.ID, version.Version); err != nil {
@@ -54,8 +54,8 @@ func (idx *Indexer) syncParserDef(run *syncRun, col *store.Collection) error {
 	}
 	incompleteScans := 0
 	for _, sessionError := range sessionErrors {
-		idx.warnf("  WARN: session %s: %v\n", sessionError.SessionID, sessionError.Err)
-		idx.recordFailure(sessionError.SessionID, "scan", sessionError.Err)
+		run.warnf("  WARN: session %s: %v\n", sessionError.SessionID, sessionError.Err)
+		run.recordFailure(sessionError.SessionID, "scan", sessionError.Err)
 		if sessionError.ScanIncomplete {
 			incompleteScans++
 		}
@@ -101,11 +101,11 @@ func (idx *Indexer) syncParserDef(run *syncRun, col *store.Collection) error {
 			LineCount:    len(session.Messages),
 			FTSContent:   text,
 			Chunks:       parserChunks,
-			FastFields:   idx.enricher.Enrich(run.ctx, col.Type, docPath, session.Metadata, parserChunks),
+			FastFields:   idx.enricher.Enrich(run, col.Type, docPath, session.Metadata, parserChunks),
 		})
 		if err != nil {
-			idx.warnf("  WARN: index %s: %v\n", docPath, err)
-			idx.recordFailure(docPath, "persistence", err)
+			run.warnf("  WARN: index %s: %v\n", docPath, err)
+			run.recordFailure(docPath, "persistence", err)
 			failed++
 			continue
 		}
@@ -117,13 +117,13 @@ func (idx *Indexer) syncParserDef(run *syncRun, col *store.Collection) error {
 	// every session visible, so cleanup must proceed or deleted sessions would
 	// linger forever while any file is drifted.
 	if incompleteScans == 0 {
-		if _, err := idx.safeCleanupOrphans(col, seenPaths, "sessions"); err != nil {
+		if _, err := idx.safeCleanupOrphans(run, col, seenPaths, "sessions"); err != nil {
 			return fmt.Errorf("cleanup sessions: %w", err)
 		}
 	} else {
-		idx.warnf("  WARN: skipping orphan cleanup due to %d incomplete scan(s)\n", incompleteScans)
+		run.warnf("  WARN: skipping orphan cleanup due to %d incomplete scan(s)\n", incompleteScans)
 	}
-	idx.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed + len(sessionErrors)})
+	run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed + len(sessionErrors)})
 	run.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)
 	if failed > 0 || len(sessionErrors) > 0 {
 		run.log.Printf(", %d failed", failed+len(sessionErrors))
@@ -132,8 +132,8 @@ func (idx *Indexer) syncParserDef(run *syncRun, col *store.Collection) error {
 	return nil
 }
 
-func (idx *Indexer) reindexParserCollection(col *store.Collection) error {
-	_, err := idx.safeCleanupOrphans(col, nil, "")
+func (idx *Indexer) reindexParserCollection(run *syncRun, col *store.Collection) error {
+	_, err := idx.safeCleanupOrphans(run, col, nil, "")
 	return err
 }
 

@@ -50,11 +50,11 @@ const (
 //	topics   — the document's topic labels
 //	entities — "TYPE:Text" pairs from NER (e.g. "ORG:OpenAI,LOC:Go")
 //	language — detected ISO 639-1 for the document
-func (idx *Indexer) semanticFastFields(ctx context.Context, label string, chunks []store.IndexChunk) map[string]string {
-	if idx.cfg == nil {
+func (run *syncRun) semanticFastFields(label string, chunks []store.IndexChunk) map[string]string {
+	if run.idx.cfg == nil {
 		return nil
 	}
-	p := idx.semanticProvider()
+	p := run.semanticProvider()
 	if p == nil {
 		return nil
 	}
@@ -77,7 +77,7 @@ func (idx *Indexer) semanticFastFields(ctx context.Context, label string, chunks
 		parts = parts[:semanticChunkCap]
 	}
 	req := semantic.Request{
-		MaxTags: idx.cfg.Config.Semantic.EffectiveMaxTags(),
+		MaxTags: run.idx.cfg.Config.Semantic.EffectiveMaxTags(),
 	}
 	for i, part := range parts {
 		req.Chunks = append(req.Chunks, semantic.Chunk{ID: i, Text: part.Content})
@@ -85,12 +85,12 @@ func (idx *Indexer) semanticFastFields(ctx context.Context, label string, chunks
 
 	// A per-request timeout budget: the service is local, so a healthy one
 	// answers in seconds; bound the worst case.
-	cctx, cancel := context.WithTimeout(ctx, idx.cfg.Config.Semantic.EffectiveTimeout())
+	cctx, cancel := context.WithTimeout(run.ctx, run.idx.cfg.Config.Semantic.EffectiveTimeout())
 	defer cancel()
 	resp, err := p.Tag(cctx, req)
 	if err != nil {
 		// Degrade: service down is expected during startup/shutdown.
-		idx.warnf("  WARN: semantic %s: %v (keyword index continues without tags)\n", label, err)
+		run.warnf("  WARN: semantic %s: %v (keyword index continues without tags)\n", label, err)
 		return nil
 	}
 
@@ -145,10 +145,13 @@ func (idx *Indexer) semanticFastFields(ctx context.Context, label string, chunks
 }
 
 // semanticProvider lazily resolves the semantic client from config. The
-// offline gate runs and the service health is checked once; a dead service
-// disables the capability for the process lifetime (re-evaluated on the
-// next process start).
-func (idx *Indexer) semanticProvider() semantic.Provider {
+// offline gate runs and the service health is checked once per Indexer (the
+// memoized decision lives on the shared instance under its mutex); a dead
+// service disables the capability for the process lifetime (re-evaluated on
+// the next process start). Warnings and the capability line print through
+// the triggering run's logger.
+func (run *syncRun) semanticProvider() semantic.Provider {
+	idx := run.idx
 	idx.mu.Lock()
 	if idx.semChecked {
 		c := idx.semClient
@@ -166,16 +169,16 @@ func (idx *Indexer) semanticProvider() semantic.Provider {
 	}
 	baseURL := idx.cfg.Config.Semantic.EffectiveBaseURL()
 	if err := semantic.ValidateOffline(idx.cfg, baseURL); err != nil {
-		idx.warnf("  WARN: semantic disabled: %v\n", err)
+		run.warnf("  WARN: semantic disabled: %v\n", err)
 		return nil
 	}
 	client := semantic.NewClient(baseURL, idx.cfg.Config.Semantic.EffectiveTimeout())
 
-	ctx, cancel := context.WithTimeout(idx.ctx(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(run.ctx, 10*time.Second)
 	defer cancel()
 	health, err := client.Health(ctx)
 	if err != nil {
-		idx.warnf("  WARN: semantic service unavailable at %s (%v) — tags disabled for this run\n", baseURL, err)
+		run.warnf("  WARN: semantic service unavailable at %s (%v) — tags disabled for this run\n", baseURL, err)
 		return nil
 	}
 	caps := []string{}
@@ -191,7 +194,7 @@ func (idx *Indexer) semanticProvider() semantic.Provider {
 	if health.Models.Topic {
 		caps = append(caps, "topic")
 	}
-	idx.log.Printf("  semantic service: %s (capabilities: %s)\n", baseURL, strings.Join(caps, ", "))
+	run.log.Printf("  semantic service: %s (capabilities: %s)\n", baseURL, strings.Join(caps, ", "))
 	idx.mu.Lock()
 	idx.semClient = client
 	idx.mu.Unlock()

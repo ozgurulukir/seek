@@ -65,6 +65,12 @@ type warnCapture struct {
 	got []string
 }
 
+// Printf satisfies the Logger interface so a warnCapture can back a syncRun
+// and capture every WARN line the pass emits.
+func (w *warnCapture) Printf(format string, v ...interface{}) {
+	w.warnf(format, v...)
+}
+
 func (w *warnCapture) warnf(format string, v ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -168,7 +174,9 @@ func TestSemanticStateRecorderSyncOutcome(t *testing.T) {
 			if tt.noProvider {
 				provider = nil
 			}
-			rec := newSemanticStateRecorder(db, cfg, func() semantic.Provider { return provider }, warns.warnf)
+			idx := NewWithDependencies(cfg, db, nil, nil).WithSemanticProvider(provider)
+			run := idx.newRun(context.Background(), warns)
+			rec := newSemanticStateRecorder(db, cfg)
 
 			docIDArg := docID
 			if tt.zeroID {
@@ -180,7 +188,7 @@ func TestSemanticStateRecorderSyncOutcome(t *testing.T) {
 			chunks := []store.IndexChunk{{Content: "alpha"}, {Content: "beta"}}
 			// Call twice to exercise the memoized resolve and warn-once paths.
 			for i := 0; i < 2; i++ {
-				if err := rec.RecordSyncOutcome(context.Background(), tt.colType, docIDArg, tt.fields, chunks); err != nil {
+				if err := rec.RecordSyncOutcome(run, tt.colType, docIDArg, tt.fields, chunks); err != nil {
 					t.Fatalf("RecordSyncOutcome: %v", err)
 				}
 			}
@@ -217,7 +225,9 @@ func TestSemanticStateRecorderBackfillWrites(t *testing.T) {
 	chunks := []store.IndexChunk{{Content: "alpha"}}
 	ctx := context.Background()
 
-	rec := newSemanticStateRecorder(db, cfg, func() semantic.Provider { return healthyFake() }, nil)
+	recIdx := NewWithDependencies(cfg, db, nil, nil).WithSemanticProvider(healthyFake())
+	run := recIdx.newRun(ctx, nopLogger{})
+	rec := newSemanticStateRecorder(db, cfg)
 
 	// Seed an error-state document with prior fast fields, then verify the
 	// three backfill write shapes against the store nil-map contract.
@@ -231,7 +241,7 @@ func TestSemanticStateRecorderBackfillWrites(t *testing.T) {
 	// Current with nil fields preserves prior fields (the no-readable-text
 	// finalize).
 	seed()
-	if err := rec.RecordBackfillCurrent(ctx, docID, doc.ContentHash, chunks, nil); err != nil {
+	if err := rec.RecordBackfillCurrent(run, docID, doc.ContentHash, chunks, nil); err != nil {
 		t.Fatalf("RecordBackfillCurrent(nil): %v", err)
 	}
 	st := semanticStateOf(t, db, docID)
@@ -245,7 +255,7 @@ func TestSemanticStateRecorderBackfillWrites(t *testing.T) {
 	// Current with an explicit empty map clears prior fields (the successful
 	// recompute-to-nothing, review M1).
 	seed()
-	if err := rec.RecordBackfillCurrent(ctx, docID, doc.ContentHash, chunks, map[string]string{}); err != nil {
+	if err := rec.RecordBackfillCurrent(run, docID, doc.ContentHash, chunks, map[string]string{}); err != nil {
 		t.Fatalf("RecordBackfillCurrent(empty): %v", err)
 	}
 	if v, _ := db.FastFields().Get(docID, "tags"); v != nil {
@@ -255,7 +265,7 @@ func TestSemanticStateRecorderBackfillWrites(t *testing.T) {
 	// Error keeps the full desired fingerprint and preserves fields so the
 	// stale query retries the document on the next pass.
 	seed()
-	if err := rec.RecordBackfillError(ctx, docID, doc.ContentHash, chunks); err != nil {
+	if err := rec.RecordBackfillError(run, docID, doc.ContentHash, chunks); err != nil {
 		t.Fatalf("RecordBackfillError: %v", err)
 	}
 	st = semanticStateOf(t, db, docID)
@@ -268,8 +278,10 @@ func TestSemanticStateRecorderBackfillWrites(t *testing.T) {
 
 	// Unresolved basis: a recorder whose provider is nil must refuse to write
 	// a fingerprint against nothing.
-	nilRec := newSemanticStateRecorder(db, cfg, func() semantic.Provider { return nil }, nil)
-	if err := nilRec.RecordBackfillCurrent(ctx, docID, doc.ContentHash, chunks, nil); err == nil {
+	nilIdx := NewWithDependencies(cfg, db, nil, nil).WithSemanticProvider(nil)
+	nilRun := nilIdx.newRun(ctx, nopLogger{})
+	nilRec := newSemanticStateRecorder(db, cfg)
+	if err := nilRec.RecordBackfillCurrent(nilRun, docID, doc.ContentHash, chunks, nil); err == nil {
 		t.Fatal("RecordBackfillCurrent without a provider must error")
 	}
 }
@@ -299,22 +311,23 @@ func TestSemanticStateRecorderBasisMemoized(t *testing.T) {
 	enabledCfg(cfg, "http://127.0.0.1:1")
 
 	counting := &countingHealthProvider{inner: healthyFake()}
-	rec := newSemanticStateRecorder(db, cfg, func() semantic.Provider { return counting }, nil)
-	ctx := context.Background()
+	recIdx := NewWithDependencies(cfg, db, nil, nil).WithSemanticProvider(counting)
+	run := recIdx.newRun(context.Background(), nopLogger{})
+	rec := newSemanticStateRecorder(db, cfg)
 	chunks := []store.IndexChunk{{Content: "alpha"}}
 
 	// Per-document desired fingerprint, a Current write, an Error write, and
 	// another fingerprint must all share the single resolved basis.
-	if _, err := rec.desiredFingerprint(ctx, chunks); err != nil {
+	if _, err := rec.desiredFingerprint(run, chunks); err != nil {
 		t.Fatalf("desiredFingerprint: %v", err)
 	}
-	if _, err := rec.desiredFingerprint(ctx, chunks); err != nil {
+	if _, err := rec.desiredFingerprint(run, chunks); err != nil {
 		t.Fatalf("second desiredFingerprint: %v", err)
 	}
-	if err := rec.RecordBackfillCurrent(ctx, docID, "h", chunks, nil); err != nil {
+	if err := rec.RecordBackfillCurrent(run, docID, "h", chunks, nil); err != nil {
 		t.Fatalf("RecordBackfillCurrent: %v", err)
 	}
-	if err := rec.RecordBackfillError(ctx, docID, "h", chunks); err != nil {
+	if err := rec.RecordBackfillError(run, docID, "h", chunks); err != nil {
 		t.Fatalf("RecordBackfillError: %v", err)
 	}
 	counting.mu.Lock()
@@ -339,16 +352,17 @@ func TestSemanticStateRecorderProviderSwapResets(t *testing.T) {
 
 	// A swapped deployment identity must change the recorded fingerprint:
 	// mutate the base URL between two successful records.
-	ctx := context.Background()
+	idx.WithSemanticProvider(healthyFake())
+	run := idx.newRun(context.Background(), nopLogger{})
 	chunks := []store.IndexChunk{{Content: "alpha"}}
-	rec := newSemanticStateRecorder(db, enabledCfg(cfg, "http://127.0.0.1:1"), func() semantic.Provider { return healthyFake() }, nil)
-	if err := rec.RecordBackfillCurrent(ctx, docID, "h", chunks, nil); err != nil {
+	rec := newSemanticStateRecorder(db, enabledCfg(cfg, "http://127.0.0.1:1"))
+	if err := rec.RecordBackfillCurrent(run, docID, "h", chunks, nil); err != nil {
 		t.Fatalf("record with identity A: %v", err)
 	}
 	first := semanticStateOf(t, db, docID)
 
-	rec2 := newSemanticStateRecorder(db, enabledCfg(cfg, "http://127.0.0.1:2"), func() semantic.Provider { return healthyFake() }, nil)
-	if err := rec2.RecordBackfillCurrent(ctx, docID, "h", chunks, nil); err != nil {
+	rec2 := newSemanticStateRecorder(db, enabledCfg(cfg, "http://127.0.0.1:2"))
+	if err := rec2.RecordBackfillCurrent(run, docID, "h", chunks, nil); err != nil {
 		t.Fatalf("record with identity B: %v", err)
 	}
 	second := semanticStateOf(t, db, docID)

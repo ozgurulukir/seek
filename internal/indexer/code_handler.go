@@ -16,15 +16,15 @@ func (idx *Indexer) syncCode(run *syncRun, col *store.Collection) error {
 		return err
 	}
 	for _, path := range skippedPaths {
-		idx.warnf("  WARN: scan skipped %s (unreadable)\n", path)
-		idx.recordFailure(path, "scan", fmt.Errorf("unreadable path"))
+		run.warnf("  WARN: scan skipped %s (unreadable)\n", path)
+		run.recordFailure(path, "scan", fmt.Errorf("unreadable path"))
 	}
 	if len(skippedPaths) == 0 {
-		if err := idx.cleanupStaleCodeDocuments(col, files); err != nil {
+		if err := idx.cleanupStaleCodeDocuments(run, col, files); err != nil {
 			return fmt.Errorf("cleanup code documents: %w", err)
 		}
 	} else {
-		idx.warnf("  WARN: skipping code orphan cleanup due to %d scan issue(s)\n", len(skippedPaths))
+		run.warnf("  WARN: skipping code orphan cleanup due to %d scan issue(s)\n", len(skippedPaths))
 	}
 
 	var indexed, skipped, failed int
@@ -35,8 +35,8 @@ func (idx *Indexer) syncCode(run *syncRun, col *store.Collection) error {
 		}
 		isSkipped, err := idx.indexCodeFile(run, col, file)
 		if err != nil {
-			idx.warnf("  WARN: %v\n", err)
-			idx.recordFailure(file.Path, "persistence", err)
+			run.warnf("  WARN: %v\n", err)
+			run.recordFailure(file.Path, "persistence", err)
 			failed++
 			continue
 		}
@@ -47,7 +47,7 @@ func (idx *Indexer) syncCode(run *syncRun, col *store.Collection) error {
 		}
 	}
 
-	idx.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
+	run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
 	run.log.Printf("Code: %d indexed, %d unchanged", indexed, skipped)
 	if failed > 0 {
 		run.log.Printf(", %d failed", failed)
@@ -57,7 +57,7 @@ func (idx *Indexer) syncCode(run *syncRun, col *store.Collection) error {
 }
 
 func (idx *Indexer) indexCodeFile(run *syncRun, col *store.Collection, file source.CodeFileInfo) (bool, error) {
-	_, unchanged, err := idx.skipUnchanged(col, file.Path, file.ContentHash, file.Mtime)
+	_, unchanged, err := idx.skipUnchanged(run, col, file.Path, file.ContentHash, file.Mtime)
 	if err != nil {
 		return false, fmt.Errorf("skip check %s: %w", file.Path, err)
 	}
@@ -83,7 +83,7 @@ func (idx *Indexer) indexCodeFile(run *syncRun, col *store.Collection, file sour
 		LineCount:    file.LineCount,
 		FTSContent:   file.Content,
 		Chunks:       codeChunks,
-		FastFields:   idx.enricher.Enrich(run.ctx, col.Type, file.Path, native, codeChunks),
+		FastFields:   idx.enricher.Enrich(run, col.Type, file.Path, native, codeChunks),
 	})
 	if err != nil {
 		return false, fmt.Errorf("index %s: %w", file.Path, err)

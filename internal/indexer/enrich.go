@@ -1,7 +1,6 @@
 package indexer
 
 import (
-	"context"
 	"strings"
 
 	"github.com/ozgurulukir/seek/internal/store"
@@ -31,7 +30,7 @@ type DocumentEnricher interface {
 	//   - non-nil, even empty: enrichment succeeded, possibly recomputing to
 	//     nothing; a non-nil empty map explicitly clears previously stored
 	//     semantic fields.
-	Enrich(ctx context.Context, colType store.CollectionType, label string, native map[string]string, chunks []store.IndexChunk) map[string]string
+	Enrich(run *syncRun, colType store.CollectionType, label string, native map[string]string, chunks []store.IndexChunk) map[string]string
 }
 
 // indexerEnricher is the default DocumentEnricher backed by the Indexer's
@@ -40,11 +39,11 @@ type indexerEnricher struct {
 	idx *Indexer
 }
 
-func (e *indexerEnricher) Enrich(ctx context.Context, colType store.CollectionType, label string, native map[string]string, chunks []store.IndexChunk) map[string]string {
+func (e *indexerEnricher) Enrich(run *syncRun, colType store.CollectionType, label string, native map[string]string, chunks []store.IndexChunk) map[string]string {
 	if !semanticEligible(colType) {
 		return native
 	}
-	semantic := e.idx.semanticFastFields(ctx, label, chunks)
+	semantic := run.semanticFastFields(label, chunks)
 	if semantic == nil {
 		// Enrichment failed or was not attempted (service down, disabled, or
 		// no readable text): nothing was recomputed, so preserve previously
