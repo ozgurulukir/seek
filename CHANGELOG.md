@@ -5,6 +5,15 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(cmd): harden unit paths and cover service stop/status on every
+  platform**: systemd expands specifiers like `%h` and `%s` in `ExecStart`
+  and `append:` paths, so the unit and log path validators now reject
+  percent alongside the existing quote and control-character checks. The
+  stop and status commands now follow the start command's convention of one
+  platform-explicit function per GOOS, which lets the fake-control-tool
+  test harness drive the darwin and windows branches — bootout exit-3
+  tolerance, schtasks query-as-probe, and the installed-but-not-running
+  status report — from any host.
 - **fix(tools): give the helper servers xberg's request discipline**: the
   flashrank, embed, and semantic servers buffered every request body in
   full and accepted unbounded document/input lists — xberg_server caps

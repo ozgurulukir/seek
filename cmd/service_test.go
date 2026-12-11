@@ -218,6 +218,9 @@ func TestValidateServiceUnitPath(t *testing.T) {
 	if err := validateServiceUnitPath("/x/seek\n.exe"); err == nil {
 		t.Fatal("control characters should still be rejected")
 	}
+	if err := validateServiceUnitPath("/x/seek%.exe"); err == nil {
+		t.Fatal("percent should be rejected: systemd expands specifiers in ExecStart")
+	}
 }
 
 func TestValidateServiceLogPath(t *testing.T) {
@@ -243,6 +246,7 @@ func TestValidateServiceLogPath(t *testing.T) {
 		{"/home/u/.cache/seek/serv&ice.log", "&"},
 		{"/home/u/.cache/seek/serv<ice.log", "<"},
 		{"/home/u/.cache/seek/serv>ice.log", ">"},
+		{"/home/u/.cache/seek/serv%ice.log", "%"},
 	}
 	for _, tt := range invalid {
 		err := validateServiceLogPath(tt.path)
