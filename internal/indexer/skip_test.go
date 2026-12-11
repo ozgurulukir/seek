@@ -28,26 +28,34 @@ func skipTestIndexer(t *testing.T) (*Indexer, *store.Store, *store.Collection) {
 
 func TestSkipUnchangedMissingDocument(t *testing.T) {
 	idx, _, col := skipTestIndexer(t)
-	unchanged, err := idx.skipUnchanged(col, "doc.md", "hash1", 100)
+	existing, unchanged, err := idx.skipUnchanged(col, "doc.md", "hash1", 100)
 	if err != nil {
 		t.Fatalf("missing document must not error: %v", err)
 	}
 	if unchanged {
 		t.Error("missing document must be re-indexed")
 	}
+	if existing != nil {
+		t.Errorf("missing document must return a nil document, got %+v", existing)
+	}
 }
 
 func TestSkipUnchangedHashMismatch(t *testing.T) {
 	idx, db, col := skipTestIndexer(t)
-	if _, err := db.UpsertDocument(col.ID, "doc.md", "t", "hash1", 100, 1); err != nil {
+	docID, err := db.UpsertDocument(col.ID, "doc.md", "t", "hash1", 100, 1)
+	if err != nil {
 		t.Fatal(err)
 	}
-	unchanged, err := idx.skipUnchanged(col, "doc.md", "hash2", 100)
+	existing, unchanged, err := idx.skipUnchanged(col, "doc.md", "hash2", 100)
 	if err != nil {
 		t.Fatalf("hash mismatch must not error: %v", err)
 	}
 	if unchanged {
 		t.Error("changed content must be re-indexed")
+	}
+	// The loaded document is returned so the caller never re-fetches the row.
+	if existing == nil || existing.ID != docID || existing.ContentHash != "hash1" {
+		t.Errorf("existing = %+v, want the stored row %d with hash1", existing, docID)
 	}
 }
 
@@ -57,12 +65,15 @@ func TestSkipUnchangedRefreshesMtime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unchanged, err := idx.skipUnchanged(col, "doc.md", "hash1", 200)
+	existing, unchanged, err := idx.skipUnchanged(col, "doc.md", "hash1", 200)
 	if err != nil {
 		t.Fatalf("unchanged document must not error: %v", err)
 	}
 	if !unchanged {
 		t.Fatal("unchanged document must be skipped")
+	}
+	if existing == nil || existing.ID != docID {
+		t.Errorf("existing = %+v, want the stored row %d", existing, docID)
 	}
 	doc, err := db.GetDocumentByIDContext(idx.ctx(), docID)
 	if err != nil {

@@ -2,8 +2,6 @@ package indexer
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -367,8 +365,10 @@ func (idx *Indexer) syncConversation(
 		}
 		// Skip on content hash, not mtime alone: an in-place edit that keeps
 		// the timestamp must still re-index. skipUnchanged also refreshes the
-		// stored mtime for genuinely unchanged files so cursors stay fresh.
-		unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
+		// stored mtime for genuinely unchanged files so cursors stay fresh,
+		// and hands back the loaded document so the delta path below never
+		// re-fetches the same row.
+		existing, unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
 		if err != nil {
 			idx.failFile(f.Path, "persistence", "skip check", err)
 			failed++
@@ -376,16 +376,6 @@ func (idx *Indexer) syncConversation(
 		}
 		if unchanged {
 			skipped++
-			continue
-		}
-
-		existing, err := idx.db.GetDocumentContext(idx.ctx(), col.ID, f.Path)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			// A store failure is not "document absent": falling through would
-			// trigger a wasteful full re-parse or a spurious failure with no
-			// root cause (review 2026-09-17 L14).
-			idx.failFile(f.Path, "persistence", "look up document", err)
-			failed++
 			continue
 		}
 
