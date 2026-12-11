@@ -8,12 +8,12 @@ import (
 	"github.com/ozgurulukir/seek/internal/store"
 )
 
-func (idx *Indexer) syncClaude(col *store.Collection) error {
+func (idx *Indexer) syncClaude(run *syncRun, col *store.Collection) error {
 	return idx.syncConversation(col, func() ([]source.ConversationFile, []source.ScanIssue, error) {
-		return source.ScanClaudeFilesContext(idx.ctx())
+		return source.ScanClaudeFilesContext(run.ctx)
 	}, func(path string, fromLine int) (ConversationBatch, error) {
 		convID := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-		msgs, imgs, imageIssues, err := source.ParseClaudeFileWithImagesContext(idx.ctx(), path, fromLine, convID)
+		msgs, imgs, imageIssues, err := source.ParseClaudeFileWithImagesContext(run.ctx, path, fromLine, convID)
 		batch := ConversationBatch{SessionID: convID, Images: imgs, ImageIssues: imageIssues}
 		if len(msgs) > 0 {
 			batch.Text = source.ClaudeConversationToText(msgs)
@@ -28,12 +28,12 @@ func (idx *Indexer) syncClaude(col *store.Collection) error {
 	}, nil)
 }
 
-func (idx *Indexer) syncCodex(col *store.Collection) error {
-	threadNames := source.LoadCodexThreadNamesContext(idx.ctx())
+func (idx *Indexer) syncCodex(run *syncRun, col *store.Collection) error {
+	threadNames := source.LoadCodexThreadNamesContext(run.ctx)
 	return idx.syncConversation(col, func() ([]source.ConversationFile, []source.ScanIssue, error) {
-		return source.ScanCodexFilesContext(idx.ctx())
+		return source.ScanCodexFilesContext(run.ctx)
 	}, func(path string, fromLine int) (ConversationBatch, error) {
-		msgs, sessionID, imgs, imageIssues, err := source.ParseCodexFileWithImagesContext(idx.ctx(), path, fromLine)
+		msgs, sessionID, imgs, imageIssues, err := source.ParseCodexFileWithImagesContext(run.ctx, path, fromLine)
 		batch := ConversationBatch{SessionID: sessionID, Images: imgs, ImageIssues: imageIssues}
 		if len(msgs) > 0 {
 			batch.Text = source.ConversationToText(msgs)

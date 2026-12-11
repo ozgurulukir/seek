@@ -8,8 +8,8 @@ import (
 	"github.com/ozgurulukir/seek/internal/store"
 )
 
-func (idx *Indexer) syncMarkdown(col *store.Collection) error {
-	files, scanIssues, err := source.ScanMarkdownContext(idx.ctx(), col.Path, col.Pattern)
+func (idx *Indexer) syncMarkdown(run *syncRun, col *store.Collection) error {
+	files, scanIssues, err := source.ScanMarkdownContext(run.ctx, col.Path, col.Pattern)
 	if err != nil {
 		return err
 	}
@@ -32,7 +32,7 @@ func (idx *Indexer) syncMarkdown(col *store.Collection) error {
 	var indexed, skipped, failed int
 	failed += len(scanIssues)
 	for _, f := range files {
-		if err := idx.ctx().Err(); err != nil {
+		if err := run.ctx.Err(); err != nil {
 			return err
 		}
 		_, unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
@@ -46,7 +46,7 @@ func (idx *Indexer) syncMarkdown(col *store.Collection) error {
 
 		maxSize, overlap := idx.chunkSize()
 		mdChunks := toIndexChunks(chunk.ChunkMarkdown(f.Content, maxSize, overlap), true)
-		_, err = idx.writer.UpsertAndReplaceIndex(idx.ctx(), store.DocumentIndex{
+		_, err = run.writer.UpsertAndReplaceIndex(run.ctx, store.DocumentIndex{
 			CollectionID: col.ID,
 			Path:         f.Path,
 			Title:        f.Title,
@@ -55,7 +55,7 @@ func (idx *Indexer) syncMarkdown(col *store.Collection) error {
 			LineCount:    f.LineCount,
 			FTSContent:   f.Content,
 			Chunks:       mdChunks,
-			FastFields:   idx.enricher.Enrich(idx.ctx(), col.Type, f.Path, f.Metadata, mdChunks),
+			FastFields:   idx.enricher.Enrich(run.ctx, col.Type, f.Path, f.Metadata, mdChunks),
 		})
 		if err != nil {
 			idx.warnf("  WARN: index %s: %v\n", f.Path, err)
@@ -67,10 +67,10 @@ func (idx *Indexer) syncMarkdown(col *store.Collection) error {
 	}
 
 	idx.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
-	idx.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)
+	run.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)
 	if failed > 0 {
-		idx.log.Printf(", %d failed", failed)
+		run.log.Printf(", %d failed", failed)
 	}
-	idx.log.Printf("\n")
+	run.log.Printf("\n")
 	return nil
 }

@@ -210,6 +210,36 @@ func (idx *Indexer) ctx() context.Context {
 	return ctx
 }
 
+// syncRun carries the per-operation state one sync pass needs: its caller
+// context, logger, and persistence writer. It is constructed once per sync at
+// the dispatch entry (SyncCollectionWithReport) and travels through
+// HandlerDeps, so handlers read these values from the run instead of the
+// shared Indexer instance.
+type syncRun struct {
+	ctx    context.Context
+	log    Logger
+	writer IndexWriter
+}
+
+// newRun builds a syncRun for one operation. A nil log inherits the
+// instance logger (which itself defaults to defaultLogger); the writer
+// always comes from the instance, which owns the persistence seam.
+func (idx *Indexer) newRun(ctx context.Context, log Logger) *syncRun {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	idx.mu.Lock()
+	if log == nil {
+		log = idx.log
+	}
+	writer := idx.writer
+	idx.mu.Unlock()
+	if log == nil {
+		log = defaultLogger{}
+	}
+	return &syncRun{ctx: ctx, log: log, writer: writer}
+}
+
 func (idx *Indexer) WithLogger(l Logger) *Indexer {
 	if l == nil {
 		l = defaultLogger{}
@@ -299,6 +329,7 @@ func (idx *Indexer) SyncCollectionWithReport(ctx context.Context, col *store.Col
 	idx.report.Collection = col.Name
 	idx.mu.Unlock()
 	idx.WithContext(ctx)
+	run := idx.newRun(ctx, idx.log)
 	h, ok := syncHandlers[col.Type]
 	if !ok {
 		idx.addSyncFailure("", "unsupported_collection", fmt.Sprintf("unknown collection type: %s", col.Type))
@@ -307,7 +338,7 @@ func (idx *Indexer) SyncCollectionWithReport(ctx context.Context, col *store.Col
 		idx.mu.Unlock()
 		return idx.LastReport(), fmt.Errorf("unknown collection type: %s", col.Type)
 	}
-	err := h.Sync(idx.ctx(), &HandlerDeps{Indexer: idx, Writer: idx.writer}, col)
+	err := h.Sync(run.ctx, &HandlerDeps{Indexer: idx, Run: run}, col)
 	if err != nil {
 		idx.mu.Lock()
 		idx.report.Failed++

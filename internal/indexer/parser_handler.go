@@ -14,15 +14,15 @@ import (
 // syncParserDef owns schema-driven source matching and its session adapter.
 // Persistence still goes through the same transactional writer as native
 // formats, so parser-specific concerns stop at this file.
-func (idx *Indexer) syncParserDef(col *store.Collection) error {
-	if err := idx.ctx().Err(); err != nil {
+func (idx *Indexer) syncParserDef(run *syncRun, col *store.Collection) error {
+	if err := run.ctx.Err(); err != nil {
 		return err
 	}
 	definition, err := parserdef.Load(col.ParserName)
 	if err != nil {
 		return fmt.Errorf("load parser %q: %w", col.ParserName, err)
 	}
-	src, version, files, err := definition.MatchContext(idx.ctx())
+	src, version, files, err := definition.MatchContext(run.ctx)
 	if err != nil {
 		return fmt.Errorf("detect source for %q: %w", col.ParserName, err)
 	}
@@ -30,16 +30,16 @@ func (idx *Indexer) syncParserDef(col *store.Collection) error {
 	reindex := col.ParserVersion != version.Version
 	var since time.Time
 	if reindex {
-		idx.log.Printf("  Parser %q version changed: %d → %d (full reindex)\n", col.ParserName, col.ParserVersion, version.Version)
+		run.log.Printf("  Parser %q version changed: %d → %d (full reindex)\n", col.ParserName, col.ParserVersion, version.Version)
 		if err := idx.reindexParserCollection(col); err != nil {
 			return fmt.Errorf("reindex: %w", err)
 		}
-		if err := idx.db.UpdateCollectionParserVersionContext(idx.ctx(), col.ID, version.Version); err != nil {
+		if err := idx.db.UpdateCollectionParserVersionContext(run.ctx, col.ID, version.Version); err != nil {
 			return fmt.Errorf("update parser version: %w", err)
 		}
 		col.ParserVersion = version.Version
 	} else {
-		maxMtime, err := idx.db.MaxDocumentMtimeContext(idx.ctx(), col.ID)
+		maxMtime, err := idx.db.MaxDocumentMtimeContext(run.ctx, col.ID)
 		if err != nil {
 			return fmt.Errorf("read parser cursor: %w", err)
 		}
@@ -48,7 +48,7 @@ func (idx *Indexer) syncParserDef(col *store.Collection) error {
 		}
 	}
 
-	sessions, sessionErrors, err := parserdef.SyncSessionsContext(idx.ctx(), src, version, files, since)
+	sessions, sessionErrors, err := parserdef.SyncSessionsContext(run.ctx, src, version, files, since)
 	if err != nil {
 		return fmt.Errorf("sync sessions: %w", err)
 	}
@@ -64,7 +64,7 @@ func (idx *Indexer) syncParserDef(col *store.Collection) error {
 	var indexed, skipped, failed int
 	seenPaths := make(map[string]bool)
 	for _, session := range sessions {
-		if err := idx.ctx().Err(); err != nil {
+		if err := run.ctx.Err(); err != nil {
 			return err
 		}
 		docPath := session.SrcPath + "#" + session.ID
@@ -93,7 +93,7 @@ func (idx *Indexer) syncParserDef(col *store.Collection) error {
 		}
 		maxSize, _ := idx.chunkSize()
 		parserChunks := toIndexChunks(chunk.ChunkConversation(text, maxSize), false)
-		_, err = idx.writer.UpsertAndReplaceIndex(idx.ctx(), store.DocumentIndex{
+		_, err = run.writer.UpsertAndReplaceIndex(run.ctx, store.DocumentIndex{
 			CollectionID: col.ID,
 			Path:         docPath,
 			Title:        title,
@@ -101,7 +101,7 @@ func (idx *Indexer) syncParserDef(col *store.Collection) error {
 			LineCount:    len(session.Messages),
 			FTSContent:   text,
 			Chunks:       parserChunks,
-			FastFields:   idx.enricher.Enrich(idx.ctx(), col.Type, docPath, session.Metadata, parserChunks),
+			FastFields:   idx.enricher.Enrich(run.ctx, col.Type, docPath, session.Metadata, parserChunks),
 		})
 		if err != nil {
 			idx.warnf("  WARN: index %s: %v\n", docPath, err)
@@ -124,11 +124,11 @@ func (idx *Indexer) syncParserDef(col *store.Collection) error {
 		idx.warnf("  WARN: skipping orphan cleanup due to %d incomplete scan(s)\n", incompleteScans)
 	}
 	idx.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed + len(sessionErrors)})
-	idx.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)
+	run.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)
 	if failed > 0 || len(sessionErrors) > 0 {
-		idx.log.Printf(", %d failed", failed+len(sessionErrors))
+		run.log.Printf(", %d failed", failed+len(sessionErrors))
 	}
-	idx.log.Printf("\n")
+	run.log.Printf("\n")
 	return nil
 }
 

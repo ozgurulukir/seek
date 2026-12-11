@@ -45,7 +45,7 @@ func TestSourceHandlerFunc_Sync(t *testing.T) {
 }
 
 func TestBindSourceHandler_ValidationErrors(t *testing.T) {
-	dummyFn := func(idx *Indexer, col *store.Collection) error {
+	dummyFn := func(idx *Indexer, run *syncRun, col *store.Collection) error {
 		return nil
 	}
 	handler := bindSourceHandler(dummyFn)
@@ -66,12 +66,17 @@ func TestBindSourceHandler_ValidationErrors(t *testing.T) {
 		},
 		{
 			name:    "nil Indexer",
-			deps:    &HandlerDeps{Writer: writer},
+			deps:    &HandlerDeps{Run: &syncRun{writer: writer}},
 			wantErr: "source handler: missing indexer dependency",
 		},
 		{
-			name:    "nil Writer",
+			name:    "nil Run",
 			deps:    &HandlerDeps{Indexer: indexer},
+			wantErr: "source handler: missing writer dependency",
+		},
+		{
+			name:    "Run without writer",
+			deps:    &HandlerDeps{Indexer: indexer, Run: &syncRun{}},
 			wantErr: "source handler: missing writer dependency",
 		},
 	}
@@ -92,13 +97,13 @@ func TestBindSourceHandler_ValidationErrors(t *testing.T) {
 func TestBindSourceHandler_Success(t *testing.T) {
 	called := false
 	expectedErr := errors.New("handler execution error")
-	dummyFn := func(idx *Indexer, col *store.Collection) error {
+	dummyFn := func(idx *Indexer, run *syncRun, col *store.Collection) error {
 		called = true
-		if idx.writer == nil {
-			t.Errorf("expected writer to be set on indexer")
+		if run.writer == nil {
+			t.Errorf("expected the run to carry the writer")
 		}
-		if idx.ctx() == nil {
-			t.Errorf("expected context to be set on indexer")
+		if run.ctx == nil {
+			t.Errorf("expected the run to carry the context")
 		}
 		if col.Name != "test-col" {
 			t.Errorf("expected collection name 'test-col', got %q", col.Name)
@@ -112,7 +117,7 @@ func TestBindSourceHandler_Success(t *testing.T) {
 	idx := New(&config.AppConfig{}, nil)
 	deps := &HandlerDeps{
 		Indexer: idx,
-		Writer:  writer,
+		Run:     &syncRun{ctx: ctx, writer: writer},
 	}
 	col := &store.Collection{Name: "test-col"}
 

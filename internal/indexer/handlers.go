@@ -8,11 +8,12 @@ import (
 )
 
 // HandlerDeps contains the injected dependencies shared by source handlers.
-// The writer is deliberately explicit at the dispatch boundary so a handler
-// cannot silently create a second persistence path.
+// The per-operation Run carries the context, logger, and writer for exactly
+// one sync pass, so a handler cannot silently create a second persistence
+// path or outlive its caller's context.
 type HandlerDeps struct {
 	Indexer *Indexer
-	Writer  IndexWriter
+	Run     *syncRun
 }
 
 // SourceHandler is the typed dispatch boundary for one collection format.
@@ -28,17 +29,15 @@ func (f sourceHandlerFunc) Sync(ctx context.Context, deps *HandlerDeps, col *sto
 	return f(ctx, deps, col)
 }
 
-func bindSourceHandler(fn func(*Indexer, *store.Collection) error) SourceHandler {
+func bindSourceHandler(fn func(*Indexer, *syncRun, *store.Collection) error) SourceHandler {
 	return sourceHandlerFunc(func(ctx context.Context, deps *HandlerDeps, col *store.Collection) error {
 		if deps == nil || deps.Indexer == nil {
 			return fmt.Errorf("source handler: missing indexer dependency")
 		}
-		if deps.Writer == nil {
+		if deps.Run == nil || deps.Run.writer == nil {
 			return fmt.Errorf("source handler: missing writer dependency")
 		}
-		deps.Indexer.WithIndexWriter(deps.Writer)
-		deps.Indexer.WithContext(ctx)
-		return fn(deps.Indexer, col)
+		return fn(deps.Indexer, deps.Run, col)
 	})
 }
 
