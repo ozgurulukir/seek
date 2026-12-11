@@ -244,8 +244,8 @@ func (s embeddingSink) save(ctx context.Context, updates []store.ChunkEmbeddingU
 // interrupts it. The candidate graph is built off-side and swapped in
 // atomically, so a hard kill mid-rebuild still leaves the old graph
 // untouched.
-func publishContext(ctx context.Context, deferred bool, saved int) (context.Context, bool) {
-	if deferred && saved > 0 {
+func publishContext(ctx context.Context, sink embeddingSink, saved int) (context.Context, bool) {
+	if sink.deferred && saved > 0 {
 		return context.WithoutCancel(ctx), true
 	}
 	return ctx, false
@@ -258,13 +258,13 @@ func publishContext(ctx context.Context, deferred bool, saved int) (context.Cont
 // already stopped the embedding, and once after, when it landed inside the
 // publish of a pass that had otherwise completed.
 func (p *Pipeline) publishSaved(ctx context.Context, opts Options, log Logger, sink embeddingSink, saved int) error {
-	publishCtx, detached := publishContext(ctx, sink.deferred, saved)
+	publishCtx, detached := publishContext(ctx, sink, saved)
 	interruptedBefore := ctx.Err() != nil
 	if detached && interruptedBefore {
 		log.Printf("\n  publishing the %d chunk(s) saved before the interrupt; this step runs to completion\n", saved)
 	}
 	err := p.syncVectorIndexIfNeeded(publishCtx, opts, log)
-	if detached && !interruptedBefore && ctx.Err() != nil {
+	if detached && !interruptedBefore && err == nil && ctx.Err() != nil {
 		log.Printf("\n  interrupted while publishing the vector index; the publish was completed\n")
 	}
 	return err
