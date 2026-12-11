@@ -75,8 +75,35 @@ class Capture:
             self.body += message.get("body", b"")
 
 
-async def drain(app, scope, body: bytes, chunk: int = 16) -> Capture:
-    """Drive one request through the middleware, sending ``body`` in chunks."""
+class FrameworkLike:
+    """An app that answers 400 for any Exception raised while reading the body.
+
+    FastAPI does this: ``request.json()`` is wrapped in ``except Exception``
+    and re-raised as an HTTPException(400), which its exception middleware
+    turns into a response.
+    """
+
+    def __init__(self) -> None:
+        self.read_error: BaseException | None = None
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            while True:
+                message = await receive()
+                if message["type"] == "http.request" and not message.get("more_body"):
+                    break
+        except Exception as exc:  # the framework behaviour under test
+            self.read_error = exc
+            await send({"type": "http.response.start", "status": 400, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+
+async def drain(app, scope, body: bytes, chunk: int = 16, send=None) -> Capture:
+    """Drive one request through the middleware, sending ``body`` in chunks.
+
+    ``send`` defaults to a Capture; pass a callable to observe every message
+    instead.
+    """
     capture = Capture()
     chunks = [body[i : i + chunk] for i in range(0, len(body), chunk)] or [b""]
     messages = [{"type": "http.request", "body": c, "more_body": True} for c in chunks]
@@ -87,7 +114,7 @@ async def drain(app, scope, body: bytes, chunk: int = 16) -> Capture:
     async def receive():
         return next(it)
 
-    await app(scope, receive, capture)
+    await app(scope, receive, send or capture)
     return capture
 
 
@@ -136,6 +163,31 @@ def test_chunked_body_over_limit_rejects() -> None:
         "oversized body never completes at the app",
         downstream.bodies == [],
         f"bodies={downstream.bodies}",
+    )
+
+
+def test_over_limit_sends_one_response_under_a_framework() -> None:
+    # The real defect this guards: with the stop signal derived from
+    # Exception, the framework answers it with a 400 after the 413 already
+    # went out, and the server logs a crash and resets the connection.
+    downstream = FrameworkLike()
+    app = BodyLimitMiddleware(downstream, limit=8)
+    statuses: list[int] = []
+
+    async def send(message) -> None:
+        if message["type"] == "http.response.start":
+            statuses.append(message["status"])
+
+    asyncio.run(drain(app, scope(), b"1234567890" * 4, chunk=16, send=send))
+    check(
+        "over-limit body under a framework yields exactly one response, the 413",
+        statuses == [413],
+        f"statuses={statuses}",
+    )
+    check(
+        "the framework never sees the stop signal",
+        downstream.read_error is None,
+        f"read_error={downstream.read_error!r}",
     )
 
 
@@ -189,6 +241,7 @@ def main() -> int:
     test_body_at_limit_passes()
     test_content_length_over_limit_rejects_early()
     test_chunked_body_over_limit_rejects()
+    test_over_limit_sends_one_response_under_a_framework()
     test_invalid_content_length_falls_through()
     test_non_http_scope_passes_through()
     test_max_body_bytes_env()

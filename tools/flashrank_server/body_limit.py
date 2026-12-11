@@ -26,8 +26,14 @@ def max_body_bytes(env_name: str) -> int:
     return positive_env_int(env_name, DEFAULT_MAX_BODY_BYTES)
 
 
-class _BodyTooLarge(Exception):
-    """Internal signal that the streamed body crossed the limit."""
+class _BodyTooLarge(BaseException):
+    """Internal signal that the streamed body crossed the limit.
+
+    A ``BaseException`` on purpose: the 413 has already gone out when it is
+    raised, so nothing downstream may turn it into another response. FastAPI
+    converts any ``Exception`` raised while a handler reads the body into a
+    400, which would put a second response on a request already answered.
+    """
 
 
 async def _reject(send, limit: int) -> None:
@@ -62,8 +68,9 @@ class BodyLimitMiddleware:
     mirroring xberg_server's early check. The enforced check counts the
     bytes actually received, so a missing or lying header cannot bypass the
     cap (chunked transfers, dribbled bodies). The rejection happens before
-    the downstream app sees the excess bytes, so the 413 is always the first
-    response on the wire. Non-HTTP scopes pass through untouched.
+    the downstream app sees the excess bytes, and the signal that stops the
+    app cannot be answered by it, so the 413 is the only response on the
+    wire. Non-HTTP scopes pass through untouched.
     """
 
     def __init__(self, app, limit: int = DEFAULT_MAX_BODY_BYTES) -> None:
