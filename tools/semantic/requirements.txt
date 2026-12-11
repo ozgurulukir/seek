@@ -4,6 +4,7 @@
 # via `uv run tools/semantic/server.py` (PEP 723 inline dependencies).
 
 fastapi
+pydantic>=2.0.0
 uvicorn
 yake>=0.7
 spacy>=3.7

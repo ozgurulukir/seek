@@ -5,6 +5,24 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(tools): give the helper servers xberg's request discipline**: the
+  flashrank, embed, and semantic servers buffered every request body in
+  full and accepted unbounded document/input lists — xberg_server caps
+  uploads at 100 MiB, but the three JSON endpoints had no equivalent. Each
+  server now installs a stdlib ASGI body-cap middleware (default 100 MiB,
+  per-server env override, advisory Content-Length reject plus an enforced
+  byte count so a lying header cannot bypass it) and stops echoing raw
+  exception text into 500 responses and the shared tag envelope — details
+  go to the server log, responses carry the exception class only. The
+  payload caps sit far above what the Go clients send, because a cap the
+  client can legitimately exceed fails the request outright rather than
+  degrading: flashrank accepts 4,096 documents of 256 KiB and a 64 KiB
+  query (the rerank pool is three times the search limit, and the CLI limit
+  is unbounded), embed 256 texts of 64 KiB, semantic 512 chunks; the caps
+  that scale with the caller's search limit or chunk configuration are
+  env-overridable. The semantic service now declares the pydantic 2
+  requirement its list-length constraints rely on. The middleware ships
+  with stdlib-only tests, and the skill-service mirror is regenerated.
 - **fix(source): keep conversation images inside the image cache**: the
   image-cache filename prefix for Claude and Codex transcripts came from
   the session/conversation id with only a length truncation. A codex id is

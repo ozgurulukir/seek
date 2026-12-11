@@ -23,6 +23,12 @@ FILES = (
     ("tools/xberg_server/upload_limit.py", "skills/seek/scripts/services/xberg_server/upload_limit.py"),
     ("tools/xberg_server/test_server.py", "skills/seek/scripts/services/xberg_server/test_server.py"),
     ("tools/flashrank_server/server.py", "skills/seek/scripts/services/flashrank_server/server.py"),
+    ("tools/flashrank_server/body_limit.py", "skills/seek/scripts/services/flashrank_server/body_limit.py"),
+    ("tools/flashrank_server/test_body_limit.py", "skills/seek/scripts/services/flashrank_server/test_body_limit.py"),
+    ("tools/embed_server/body_limit.py", "skills/seek/scripts/services/embed_server/body_limit.py"),
+    ("tools/embed_server/test_body_limit.py", "skills/seek/scripts/services/embed_server/test_body_limit.py"),
+    ("tools/semantic/body_limit.py", "skills/seek/scripts/services/semantic/body_limit.py"),
+    ("tools/semantic/test_body_limit.py", "skills/seek/scripts/services/semantic/test_body_limit.py"),
     ("tools/embed_server/server.py", "skills/seek/scripts/services/embed_server/server.py"),
 )
 
