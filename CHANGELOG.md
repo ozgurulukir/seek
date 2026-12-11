@@ -31,6 +31,15 @@ All notable changes to `seek` are documented here. This follows
   caller's logger directly, so the pipeline and the collection service no
   longer re-arm the shared instance. Warn-once semantic resolution
   cadence and WARN accounting are unchanged.
+- **refactor(pipeline,app): keep one embedding entrypoint**: running an
+  embed pass meant choosing between five exported entry points. The two
+  package-level wrappers had no production callers and built their
+  pipeline without the constructor's provider normalization, and
+  Runtime.EmbedPending gated the vector-index refresh on a flag whose
+  only source was a function whose single success return is a literal
+  true. The wrappers, the runtime helper, the flag, and the always-true
+  bool return are gone; `seek embed` calls the pipeline method directly
+  like every other caller.
 - **fix(extractor,semantic,cmd): bound remote decodes and pin the WARN log
   prefix**: two remote responses were still decoded without a size limit —
   the semantic client's successful `/tag` response and the xberg client's
