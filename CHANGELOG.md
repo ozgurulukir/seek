@@ -5,6 +5,22 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(pipeline): publish saved vectors when a deferred pass is interrupted**:
+  a `seek embed --force` run interrupted by Ctrl-C persisted the batches it
+  had already re-embedded to SQLite but never published them to the graph —
+  and a later incremental sync never repairs IDs already in the graph, so the
+  old vectors kept serving until the next forced rebuild. The pass now
+  publishes what it saved under a detached context, mirroring the store's
+  cancel-proof restore path. The publish is detached whenever a forced pass
+  has saved anything, not only once the context is already cancelled: the
+  interrupt may just as well land during the pass-final rebuild, which
+  honors cancellation and would otherwise be discarded half-built. The
+  publish runs to completion — neither a second Ctrl-C nor a plain kill
+  skips it — and the candidate graph it swaps in is built off-side, so a
+  hard kill mid-rebuild still leaves the old graph untouched. The batch
+  branch gets the same treatment, and the keyset streaming loop gains a test
+  for the exact-page-multiple termination.
+
 - **refactor(pipeline): name the embedding publish decision in one sink**:
   the force-vs-eager vector-index update choice was a bare bool computed at
   two sites and threaded through eight pipeline signatures alongside the
