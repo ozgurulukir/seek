@@ -541,3 +541,37 @@ func TestParseCodexFileWithImagesContext_ReportsURIDrops(t *testing.T) {
 		})
 	}
 }
+
+// TestParseCodexFileWithImagesContext_SessionIDCannotEscapeImageCache pins
+// the image-cache containment. The session id comes from transcript
+// content, so an id shaped like a relative path must degrade to a plain
+// filename component instead of steering the saved path — or the
+// directories MkdirAll creates — outside the image cache.
+func TestParseCodexFileWithImagesContext_SessionIDCannotEscapeImageCache(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	const pngDataURI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+	lines := []string{
+		`{"type":"session_meta","payload":{"id":"a/../../pw"}}`,
+		`{"type":"response_item","payload":{"role":"user","content":[{"type":"input_image","image_url":"` + pngDataURI + `"}]}}`,
+	}
+	path := writeTempFile(t, strings.Join(lines, "\n"))
+
+	_, _, images, _, err := ParseCodexFileWithImagesContext(context.Background(), path, 0)
+	if err != nil {
+		t.Fatalf("ParseCodexFileWithImagesContext: %v", err)
+	}
+	if len(images) != 1 {
+		t.Fatalf("expected 1 extracted image, got %d", len(images))
+	}
+	cacheDir := ImageCacheDir()
+	if dir := filepath.Dir(images[0].SavedPath); dir != cacheDir {
+		t.Errorf("image saved under %q, want the image cache %q", dir, cacheDir)
+	}
+	if base := filepath.Base(images[0].SavedPath); base != "codex-a_______-0.png" {
+		t.Errorf("image name = %q, want the sanitized session-id prefix", base)
+	}
+}

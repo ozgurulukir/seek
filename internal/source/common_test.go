@@ -122,3 +122,24 @@ func TestImageCacheDir(t *testing.T) {
 		t.Errorf("ImageCacheDir() returned %q, expected %q", actualPath, expectedPath)
 	}
 }
+
+func TestSanitizeImagePrefix(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"uuid passes through", "a1b2c3d4", "a1b2c3d4"},
+		{"dashes and underscores pass through", "sess-1_2", "sess-1_2"},
+		{"relative path collapses", "../../pw", "______pw"},
+		{"windows drive collapses", `C:\temp`, "C__temp"},
+		{"empty stays empty", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sanitizeImagePrefix(tt.in); got != tt.want {
+				t.Errorf("sanitizeImagePrefix(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}

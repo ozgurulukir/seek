@@ -202,6 +202,7 @@ func extractCodexImages(sessionID string, contentBlocks []codexContentBlock, tex
 	if len(sid) > 8 {
 		sid = sid[:8]
 	}
+	sid = sanitizeImagePrefix(sid)
 
 	for _, c := range contentBlocks {
 		if c.Type != "input_image" || c.ImageURL == "" {
