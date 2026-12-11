@@ -40,6 +40,13 @@ All notable changes to `seek` are documented here. This follows
   true. The wrappers, the runtime helper, the flag, and the always-true
   bool return are gone; `seek embed` calls the pipeline method directly
   like every other caller.
+- **refactor(pipeline,app): count reindex verification through the
+  pipeline**: the embedding-rebuild verification re-derived which pending
+  chunks the pass should have embedded, one package away from the skip
+  rules themselves — a new skip rule would have failed verification on a
+  healthy rebuild and triggered the expensive embedding-space restore on
+  success. The pipeline now exposes the count under its own mode and
+  multimodal rules, and the verification consumes it.
 - **fix(extractor,semantic,cmd): bound remote decodes and pin the WARN log
   prefix**: two remote responses were still decoded without a size limit —
   the semantic client's successful `/tag` response and the xberg client's
