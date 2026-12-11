@@ -235,6 +235,43 @@ func TestFormats_FetchedOnce(t *testing.T) {
 	}
 }
 
+// The formats listing is decoded behind a bound like the extract response:
+// a listing exactly at the cap is read in full, and one past it is rejected
+// instead of buffered without limit.
+func TestFormats_ResponseBound(t *testing.T) {
+	const head, tail = `[{"extension":".docx","padding":"`, `"}]`
+	tests := []struct {
+		name    string
+		padding int
+		wantErr bool
+	}{
+		{"at the cap", maxFormatsResponseBytes - len(head) - len(tail), false},
+		{"one past the cap", maxFormatsResponseBytes - len(head) - len(tail) + 1, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte(head))
+				w.Write(bytes.Repeat([]byte("x"), tt.padding))
+				w.Write([]byte(tail))
+			}))
+			defer srv.Close()
+
+			c, err := New(config.ExtractorConfig{Backend: "xberg", XbergBaseURL: srv.URL}, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = c.ensureFormats(context.Background())
+			if gotErr := err != nil; gotErr != tt.wantErr {
+				t.Fatalf("ensureFormats with a %d-byte listing: err = %v, wantErr %t", len(head)+tt.padding+len(tail), err, tt.wantErr)
+			}
+			if tt.wantErr && !strings.Contains(err.Error(), "decode formats") {
+				t.Fatalf("err = %v, want the formats decode error", err)
+			}
+		})
+	}
+}
+
 func TestNew(t *testing.T) {
 	tests := []struct {
 		name             string
