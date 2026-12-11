@@ -422,3 +422,76 @@ func TestEmbedBatchContext_CanceledCtx(t *testing.T) {
 		t.Errorf("persisted embeddings despite canceled context: %d of %d chunks still pending", len(remaining), len(chunks))
 	}
 }
+
+// TestCountEmbeddablePending_ClassifiesImages pins the reset-verification
+// arithmetic the reindex check relies on: a text-only model does not count
+// image chunks as required work (they legitimately stay pending), while a
+// multimodal model counts every pending chunk.
+func TestCountEmbeddablePending_ClassifiesImages(t *testing.T) {
+	db := newPipelineStore(t)
+	cfg := appConfigFor(t, func(c *config.Config) {
+		c.Embedding.BaseURL = "http://127.0.0.1:0/v1"
+		c.Embedding.Model = "text-embedding-3-small"
+		c.Embedding.APIKey = "k"
+		c.Embedding.Dimensions = 4
+	})
+	col, err := db.CreateCollection("counts", store.CollectionTypeMarkdown, t.TempDir(), "*.md")
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	docID, err := db.UpsertDocument(col.ID, "doc.md", "Doc", "h", 1, 1)
+	if err != nil {
+		t.Fatalf("UpsertDocument: %v", err)
+	}
+	for i := 0; i < 7; i++ {
+		if err := db.InsertChunk(docID, i, fmt.Sprintf("text %d", i), nil); err != nil {
+			t.Fatalf("InsertChunk %d: %v", i, err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		if err := db.InsertImageChunk(docID, 100+i, "caption", fmt.Sprintf("img%d.png", i), nil); err != nil {
+			t.Fatalf("InsertImageChunk %d: %v", i, err)
+		}
+	}
+
+	provider, err := embed.NewProviderFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("provider: %v", err)
+	}
+	p := New(cfg, db, nil, provider)
+
+	// Text-only: the 3 image chunks legitimately stay pending. The count is
+	// scoped to the seeded collection because newPipelineStore leaves one
+	// pending chunk behind.
+	cfg.Config.Embedding.Multimodal = false
+	got, err := p.CountEmbeddablePending(context.Background(), Options{CollectionID: col.ID})
+	if err != nil {
+		t.Fatalf("CountEmbeddablePending (text-only): %v", err)
+	}
+	if got != 7 {
+		t.Fatalf("text-only embeddable pending = %d, want 7 (images excluded)", got)
+	}
+
+	// Multimodal: every pending chunk is required work.
+	cfg.Config.Embedding.Multimodal = true
+	got, err = p.CountEmbeddablePending(context.Background(), Options{CollectionID: col.ID})
+	if err != nil {
+		t.Fatalf("CountEmbeddablePending (multimodal): %v", err)
+	}
+	if got != 10 {
+		t.Fatalf("multimodal embeddable pending = %d, want 10 (images included)", got)
+	}
+
+	// Collection scoping: only that collection's chunks count.
+	other, err := db.CreateCollection("other", store.CollectionTypeMarkdown, t.TempDir(), "*.md")
+	if err != nil {
+		t.Fatalf("CreateCollection other: %v", err)
+	}
+	got, err = p.CountEmbeddablePending(context.Background(), Options{CollectionID: other.ID})
+	if err != nil {
+		t.Fatalf("CountEmbeddablePending (scoped): %v", err)
+	}
+	if got != 0 {
+		t.Fatalf("scoped embeddable pending = %d, want 0 (empty collection)", got)
+	}
+}
