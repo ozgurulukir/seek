@@ -50,7 +50,7 @@ func (c *EmbedCmd) Run(cfg *config.AppConfig) (err error) {
 
 	// M4: the full embed pass lives in internal/pipeline so `seek sync` and
 	// stop hooks can run it in-process. This command is a thin wrapper.
-	return runtime.EmbedPending(ctx, pipeline.Options{
+	return runtime.Pipeline.EmbedPendingContext(ctx, pipeline.Options{
 		Force:       c.Force,
 		Realtime:    c.Realtime,
 		Batch:       c.Batch,

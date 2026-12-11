@@ -181,23 +181,18 @@ func (p *Pipeline) Sync(ctx context.Context, col *store.Collection, opts Options
 }
 
 // EmbedPendingContext runs one embedding pass with the provider owned by this
-// pipeline. The method is the runtime path; the package-level function below
-// remains a compatibility wrapper for callers that do not construct a Runtime.
+// pipeline, mirroring the semantics of `seek embed`: pending-chunk fetch,
+// text/image split, the multimodal-vs-text client decision, and the
+// vector-index sync. It is the single embedding entrypoint; callers construct
+// the pipeline (New) and own its provider.
+//
+// A provider or persistence failure is returned after the completed prefix;
+// chunks without an embedding remain pending and can be retried safely.
 func (p *Pipeline) EmbedPendingContext(ctx context.Context, opts Options, log Logger) error {
 	if p == nil {
 		return fmt.Errorf("embedding pipeline is nil")
 	}
 	return p.embedPendingContext(ctx, opts, log)
-}
-
-// EmbedPending embeds all chunks that still lack an embedding, mirroring the
-// semantics of `seek embed`: pending-chunk fetch, text/image split, the
-// multimodal-vs-text client decision, and the vector-index sync.
-//
-// A provider or persistence failure is returned after the completed prefix;
-// chunks without an embedding remain pending and can be retried safely.
-func EmbedPending(cfg *config.AppConfig, db *store.Store, opts Options, log Logger) error {
-	return EmbedPendingContext(context.Background(), cfg, db, opts, log)
 }
 
 // embeddingSink is the per-pass destination for computed embeddings. A
@@ -276,17 +271,6 @@ func chunkTexts(chunks []store.Chunk) []string {
 		texts[i] = ch.Content
 	}
 	return texts
-}
-
-// EmbedPendingContext is the runtime-owned embedding entrypoint. It keeps
-// lock, network, and SQLite work cancellable while preserving the legacy
-// wrapper above for direct callers.
-func EmbedPendingContext(ctx context.Context, cfg *config.AppConfig, db *store.Store, opts Options, log Logger) error {
-	provider, err := embed.NewProviderFromConfig(cfg)
-	if err != nil {
-		return err
-	}
-	return (&Pipeline{cfg: cfg, db: db, provider: provider, pageSize: batchPendingChunkPage}).embedPendingContext(ctx, opts, log)
 }
 
 func (p *Pipeline) embedPendingContext(ctx context.Context, opts Options, log Logger) error {
