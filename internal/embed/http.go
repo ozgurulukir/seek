@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ozgurulukir/seek/internal/config"
+	"github.com/ozgurulukir/seek/internal/httpx"
 )
 
 // maxErrorBody bounds how many bytes of a non-OK response body are read and
@@ -134,7 +135,8 @@ func reorderEmbeddings(opName string, entries []indexedEmbedding, n int) ([][]fl
 	return result, nil
 }
 
-// newHTTPClient applies the shared transport policy for this package:
+// newHTTPClient applies the shared transport policy for this package, via
+// httpx.NewClient:
 //
 //   - offline mode (privacy.offline_only) must never egress: no environment
 //     proxy, no redirects.
@@ -143,22 +145,9 @@ func reorderEmbeddings(opName string, entries []indexedEmbedding, n int) ([][]fl
 //     could otherwise ride HTTP_PROXY, and a loopback service must not be able
 //     to redirect private payloads to an external host.
 //
-// Remote endpoints keep Go's normal proxy and redirect behavior.
+// Remote endpoints may redirect only within their own origin: embedding
+// payloads are private, so a 307/308 must not re-send them to a different
+// host.
 func newHTTPClient(timeout time.Duration, offline bool, endpoint string) *http.Client {
-	client := &http.Client{Timeout: timeout}
-	if !offline && !config.IsNumericLoopbackURL(endpoint) {
-		return client
-	}
-	transport, ok := http.DefaultTransport.(*http.Transport)
-	if ok {
-		transport = transport.Clone()
-	} else {
-		transport = &http.Transport{}
-	}
-	transport.Proxy = nil
-	client.Transport = transport
-	client.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	return client
+	return httpx.NewClient(timeout, offline || config.IsNumericLoopbackURL(endpoint))
 }
