@@ -143,3 +143,30 @@ func TestSanitizeImagePrefix(t *testing.T) {
 		})
 	}
 }
+
+func TestImagePrefix(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"uuid first eight pass through", "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "a1b2c3d4"},
+		{"short id unchanged", "sess-1", "sess-1"},
+		{"multibyte runes keep rune budget", "éééééABCDE", "_____ABC"},
+		{"all multibyte truncates to underscores", "éééééééééé", "________"},
+		{"split-rune shape stays valid", "1234567éXYZ", "1234567_"},
+		{"path separators collapse then truncate", "../../pw-extra", "______pw"},
+		{"invalid bytes degrade to underscores", "\xff\xfe123456789", "__123456"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := imagePrefix(tt.in)
+			if got != tt.want {
+				t.Errorf("imagePrefix(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+			if len(got) > 8 {
+				t.Errorf("imagePrefix(%q) = %q, longer than 8 bytes", tt.in, got)
+			}
+		})
+	}
+}
