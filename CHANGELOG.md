@@ -5,6 +5,17 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(source): sanitize image prefixes before truncating**: Claude and
+  Codex image-cache prefixes truncated the session/conversation id by
+  bytes before sanitizing, so a multi-byte rune could be split and the
+  surviving prefix depended on byte position rather than rune count. Both
+  parsers now share an `imagePrefix` helper that sanitizes first (pure
+  ASCII output) and then truncates; UUID/ASCII ids are byte-identical.
+- **test: cover main.go in the WARN-prefix guard**: `TestWarnPrefixConvention`
+  scanned only `cmd` and `internal`, so a `warning:` spelling in root-level
+  `main.go` would have escaped the convention. The guard now includes
+  `main.go` and documents the deliberate substring strictness and the
+  `third_party/` exclusion.
 - **fix(indexer): stop re-fetching the document during conversation sync**:
   the conversation path loaded the existing document for the hash-based
   skip check and then re-ran the same point SELECT before the delta parse.

@@ -198,11 +198,7 @@ func parseCodexSessionMeta(payload json.RawMessage) string {
 func extractCodexImages(sessionID string, contentBlocks []codexContentBlock, textParts []string, prevMessages []CodexMessage, imgIdx *int) ([]ConversationImage, []ScanIssue) {
 	var images []ConversationImage
 	var issues []ScanIssue
-	sid := sessionID
-	if len(sid) > 8 {
-		sid = sid[:8]
-	}
-	sid = sanitizeImagePrefix(sid)
+	sid := imagePrefix(sessionID)
 
 	for _, c := range contentBlocks {
 		if c.Type != "input_image" || c.ImageURL == "" {
