@@ -5,6 +5,18 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(httpx): keep provider redirects same-origin**: provider payloads
+  (document text, images, uploaded files) are private, but the embedding,
+  VL, rerank, OCR, semantic, and xberg clients followed redirects
+  divergently — 307/308 responses could re-send a payload to a different
+  host, and numeric-loopback endpoints could ride HTTP_PROXY. All provider
+  clients now share `internal/httpx`: isolated endpoints (offline mode,
+  numeric loopback) refuse every redirect and ignore environment proxies;
+  remote endpoints follow redirects only within the original canonical
+  origin (scheme, case-insensitive host, effective port), so an
+  http→https upgrade via redirect must be configured with the final URL
+  directly, and cross-origin refusals name only scheme and host.
+
 - **fix(pipeline): stream the async batch pass in bounded segments**: the
   batch embed pass fetched the entire pending set into memory (decoded
   content included) and uploaded it as one provider job, so a fresh index
