@@ -588,3 +588,84 @@ func TestDroppedImageError_CapsListedReasons(t *testing.T) {
 		t.Errorf("summary = %q, lists reasons beyond the cap", got)
 	}
 }
+
+// TestSyncConversationScanIssuePreservesExistingDocuments pins the
+// scan-completeness gate on conversation orphan cleanup: a transcript the
+// scanner could not read is missing from the scan's seen set, so trusting
+// that set would delete the document of a file that still exists on disk.
+// A later complete scan must clean up as usual under the same gate.
+func TestSyncConversationScanIssuePreservesExistingDocuments(t *testing.T) {
+	idx, db, col := cleanupTestIndexer(t)
+	col.Type = store.CollectionTypeClaude
+
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.jsonl")
+	ghost := filepath.Join(dir, "ghost.jsonl")
+	for _, pair := range [][2]string{{good, "alpha question\n"}, {ghost, "ghost question\n"}} {
+		if err := os.WriteFile(pair[0], []byte(pair[1]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	parseLive := func(p string, fromLine int) (ConversationBatch, error) {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return ConversationBatch{}, err
+		}
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		if fromLine > 0 {
+			if fromLine >= len(lines) {
+				return ConversationBatch{}, nil
+			}
+			lines = lines[fromLine:]
+		}
+		return ConversationBatch{SessionID: "s-" + filepath.Base(p), Text: strings.Join(lines, "\n")}, nil
+	}
+	scan := func(files []source.ConversationFile, issues []source.ScanIssue) func() ([]source.ConversationFile, []source.ScanIssue, error) {
+		return func() ([]source.ConversationFile, []source.ScanIssue, error) {
+			return files, issues, nil
+		}
+	}
+
+	// Pass 1 — both transcripts readable: both index.
+	if err := idx.syncConversation(testRun(idx), col, scan([]source.ConversationFile{
+		{Path: good, Mtime: 100.0, ContentHash: "good-1"},
+		{Path: ghost, Mtime: 100.0, ContentHash: "ghost-1"},
+	}, nil), parseLive, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass 2 — the ghost transcript becomes unreadable: the scanner reports a
+	// scan issue and leaves it out of the seen set. The gate must skip orphan
+	// cleanup so the indexed document survives until the file is readable
+	// again (before the gate, this pass deleted it).
+	logs := &sliceLogger{}
+	idx.WithLogger(logs)
+	if err := idx.syncConversation(testRun(idx), col, scan([]source.ConversationFile{
+		{Path: good, Mtime: 100.0, ContentHash: "good-1"},
+	}, []source.ScanIssue{{Path: ghost, Err: fmt.Errorf("permission denied")}}), parseLive, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.GetDocumentContext(context.Background(), col.ID, ghost); err != nil {
+		t.Fatalf("scan issue deleted the indexed document: %v", err)
+	}
+	if res, err := db.SearchFTSContext(context.Background(), `"ghost question"`, 5, nil); err != nil || len(res) != 1 {
+		t.Fatalf("FTS ghost after unreadable-transcript sync = %+v (%v), want 1", res, err)
+	}
+	if joined := strings.Join(logs.msgs, ""); !strings.Contains(joined, "WARN: scan "+ghost) {
+		t.Fatalf("scan issue was not warned: %q", joined)
+	}
+
+	// Pass 3 — a complete scan again: cleanup still runs under the gate, so a
+	// genuinely deleted transcript is purged once the scan can say so.
+	if err := os.Remove(good); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.syncConversation(testRun(idx), col, scan([]source.ConversationFile{
+		{Path: ghost, Mtime: 100.0, ContentHash: "ghost-1"},
+	}, nil), parseLive, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.GetDocumentContext(context.Background(), col.ID, good); err == nil {
+		t.Fatal("orphan cleanup skipped on a complete scan; deleted transcript still indexed")
+	}
+}
