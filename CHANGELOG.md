@@ -5,6 +5,14 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(indexer): unify skip-check failures to continue-and-count**: a
+  failed hash-skip load aborted the whole sync pass (discarding the
+  report and skipping embedding) in the markdown, image, and PDF handlers,
+  while documents/code/conversations recorded the file and continued;
+  documents also failed silently without a WARN line. Every handler now
+  records a per-file `persistence` failure and continues, and the policy
+  is documented on `skipUnchanged`. The documents loop also gained the
+  per-file context-cancellation check the other handlers already had.
 - **fix(indexer): stop re-fetching the document during conversation sync**:
   the conversation path loaded the existing document for the hash-based
   skip check and then re-ran the same point SELECT before the delta parse.
