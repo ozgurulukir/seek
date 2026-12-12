@@ -145,6 +145,14 @@ func (s *Store) RecoverVectorIndex(ctx context.Context) error {
 		return nil
 	}
 	previous := metadata.ManifestGeneration()
+	// A fresh, never-loaded, empty graph carries no provenance claim:
+	// materializing it from SQLite is best-effort. If the persisted
+	// embeddings cannot enter this graph (e.g. dimension/profile drift),
+	// recovery must not fail the whole open — lexical search does not need
+	// the graph, and vector search falls back to a linear scan behind the
+	// profile gate, which owns the mismatch error. A loaded or
+	// previously-proven graph (Len > 0, or needsRebuild) rebuilds strictly.
+	materializeOnly := !needsRebuild && previous == "" && s.vector().Len() == 0
 	if err := s.vector().Clear(); err != nil {
 		return fmt.Errorf("clear stale vector index: %w", err)
 	}
@@ -156,11 +164,23 @@ func (s *Store) RecoverVectorIndex(ctx context.Context) error {
 	}
 	// Preserve any warning cross-validation already raised (e.g. a
 	// fingerprint divergence the rebuild does not fix).
-	if w, ok := s.vector().(VectorIndexWarning); ok && w.Warning() != "" {
-		rebuildWarning = w.Warning() + "; " + rebuildWarning
+	priorWarning := ""
+	if w, ok := s.vector().(VectorIndexWarning); ok {
+		priorWarning = w.Warning()
+	}
+	if priorWarning != "" {
+		rebuildWarning = priorWarning + "; " + rebuildWarning
 	}
 	metadata.SetWarning(rebuildWarning)
 	if _, err := s.syncVectorIndexFullContext(ctx); err != nil {
+		if materializeOnly {
+			failureWarning := fmt.Sprintf("vector index left empty (persisted embeddings not materialized): %v; vector search falls back to linear scan", err)
+			if priorWarning != "" {
+				failureWarning = priorWarning + "; " + failureWarning
+			}
+			metadata.SetWarning(failureWarning)
+			return nil
+		}
 		return fmt.Errorf("rebuild stale vector index: %w", err)
 	}
 	// No SetManifestGeneration(current) here: the rebuild captured the

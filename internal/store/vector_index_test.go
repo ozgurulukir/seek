@@ -690,3 +690,32 @@ func TestEmptyDBGenerationIsProvenEmptyHash(t *testing.T) {
 		t.Errorf("proven-empty recovery warned: %q", w)
 	}
 }
+
+// TestRecoverMaterializeOnlyToleratesDimensionDrift pins the fresh-empty
+// recovery path: an index that was never loaded and holds nothing carries
+// no provenance claim, so failing to materialize persisted embeddings
+// (here: 2-dim vectors in a 3-dim index) warns and leaves the graph empty
+// instead of failing the whole open — lexical search must not depend on
+// vector materialization, and the profile gate owns the mismatch error.
+func TestRecoverMaterializeOnlyToleratesDimensionDrift(t *testing.T) {
+	s := newTestStore(t)
+	insertVecDoc(t, s, "doc", [][]float32{{0.1, 0.2}}) // 2-dim embeddings
+	idx, err := newHNSWIndex(3, 16, 50)                // 3-dim index
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetVectorIndex(idx)
+
+	if err := s.RecoverVectorIndex(context.Background()); err != nil {
+		t.Fatalf("materialize-only recovery must not fail open: %v", err)
+	}
+	if idx.Len() != 0 {
+		t.Errorf("graph len = %d, want 0 (materialization skipped)", idx.Len())
+	}
+	if w := idx.Warning(); !strings.Contains(w, "left empty") {
+		t.Errorf("warning = %q, want the materialization-skipped notice", w)
+	}
+	if got := idx.ManifestGeneration(); got != "" {
+		t.Errorf("generation = %q, want unproven (nothing was built)", got)
+	}
+}
