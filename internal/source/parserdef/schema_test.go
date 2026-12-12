@@ -1,8 +1,10 @@
 package parserdef
 
 import (
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -291,5 +293,100 @@ func TestListWithBrokenOverride(t *testing.T) {
 				t.Errorf("opencode should have Def=nil when override is broken")
 			}
 		}
+	}
+}
+
+// captureStderr redirects os.Stderr into a pipe so WARN assertions can read
+// what the loader printed. The returned func drains and returns the output.
+func captureStderr(t *testing.T) func() string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	t.Cleanup(func() {
+		os.Stderr = old
+		r.Close()
+	})
+	return func() string {
+		w.Close()
+		out, _ := io.ReadAll(r)
+		return string(out)
+	}
+}
+
+// TestLoadUnreadableOverrideWarnsAndFallsBack pins the WARN convention on
+// the sync path: an override that exists but cannot be read must not
+// silently masquerade as the embedded schema — the loader warns and falls
+// back. A missing override stays silent.
+func TestLoadUnreadableOverrideWarnsAndFallsBack(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	// An override path that is a directory: os.ReadFile fails with EISDIR,
+	// deterministically, without depending on permission-bit semantics.
+	overrideDir := filepath.Join(tmpHome, ".config", "seek", "parsers")
+	if err := os.MkdirAll(filepath.Join(overrideDir, "opencode.yaml"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	drain := captureStderr(t)
+	def, err := Load("opencode")
+	if err != nil {
+		t.Fatalf("Load must fall back to the embedded schema: %v", err)
+	}
+	if def.Name != "opencode" {
+		t.Errorf("Name = %q, want the embedded opencode schema", def.Name)
+	}
+	if got := drain(); !strings.Contains(got, "WARN: parser override") || !strings.Contains(got, "using embedded schema") {
+		t.Fatalf("unreadable override was not warned: %q", got)
+	}
+}
+
+// TestLoadMissingOverrideStaysSilent pins the silent side of the convention:
+// the normal no-override case must not produce a WARN.
+func TestLoadMissingOverrideStaysSilent(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	drain := captureStderr(t)
+	if _, err := Load("opencode"); err != nil {
+		t.Fatalf("Load embedded: %v", err)
+	}
+	if got := drain(); got != "" {
+		t.Fatalf("missing override produced output: %q", got)
+	}
+}
+
+// TestListWithUnreadableOverrideDirWarns pins the List-side WARN: an
+// unreadable override directory must not silently hide every user override.
+func TestListWithUnreadableOverrideDirWarns(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	// The override "directory" is a file, so ReadDir fails with ENOTDIR.
+	overrideParent := filepath.Join(tmpHome, ".config", "seek")
+	if err := os.MkdirAll(overrideParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(overrideParent, "parsers"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	drain := captureStderr(t)
+	defs, err := List()
+	if err != nil {
+		t.Fatalf("List must still serve embedded schemas: %v", err)
+	}
+	if len(defs) == 0 {
+		t.Fatal("List returned no embedded schemas")
+	}
+	if got := drain(); !strings.Contains(got, "WARN: parser override dir") || !strings.Contains(got, "skipping user overrides") {
+		t.Fatalf("unreadable override dir was not warned: %q", got)
 	}
 }

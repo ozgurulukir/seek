@@ -19,6 +19,11 @@ All notable changes to `seek` are documented here. This follows
   gates: code scans report skipped paths rather than scan issues, and parser
   cleanup keys on incomplete session drains rather than scan issues), and a
   complete scan still cleans up as before.
+- **fix(source): unreadable parser overrides warn instead of silently
+  falling back**: an override file (or the whole override directory) that
+  exists but cannot be read now prints a `WARN:` line and falls back to the
+  embedded schema, instead of silently masquerading as it; a missing
+  override stays silent as before.
 - **fix(pipeline): stream the async batch pass in bounded segments**: the
   batch embed pass fetched the entire pending set into memory (decoded
   content included) and uploaded it as one provider job, so a fresh index
