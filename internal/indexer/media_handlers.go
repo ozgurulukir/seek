@@ -39,7 +39,9 @@ func (idx *Indexer) syncImage(run *syncRun, col *store.Collection) error {
 		}
 		_, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 		if err != nil {
-			return fmt.Errorf("image skip check %s: %w", f.Path, err)
+			run.failFile(f.Path, "persistence", "skip check", err)
+			failed++
+			continue
 		}
 		if unchanged {
 			skipped++
@@ -109,7 +111,9 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 		}
 		_, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 		if err != nil {
-			return fmt.Errorf("PDF skip check %s: %w", f.Path, err)
+			run.failFile(f.Path, "persistence", "skip check", err)
+			failed++
+			continue
 		}
 		if unchanged {
 			skipped++
