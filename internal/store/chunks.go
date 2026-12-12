@@ -92,6 +92,9 @@ func (s *Store) InsertChunkWithLines(docID int64, seq int, content string, start
 		`INSERT INTO chunks (document_id, seq, content, content_zstd, embedding, chunk_type, image_path, start_line, end_line, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
 		docID, seq, content, contentZstd, encodeEmbedding(embedding), ChunkTypeText, startLine, endLine, now,
 	)
+	if err == nil && len(embedding) > 0 {
+		s.invalidateVectorGeneration()
+	}
 	return err
 }
 
@@ -171,6 +174,9 @@ func (s *Store) InsertImageChunk(docID int64, seq int, context string, imagePath
 		`INSERT INTO chunks (document_id, seq, content, content_zstd, embedding, chunk_type, image_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		docID, seq, context, contentZstd, encodeEmbedding(embedding), ChunkTypeImage, imagePath, now,
 	)
+	if err == nil && len(embedding) > 0 {
+		s.invalidateVectorGeneration()
+	}
 	return err
 }
 
@@ -234,6 +240,11 @@ func (s *Store) PersistChunkEmbeddingsBatchContext(ctx context.Context, updates 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit batch embedding update: %w", err)
 	}
+	// SQLite now differs from the live graph until a sync reconciles it
+	// (PublishChunkEmbeddingsBatchContext does so immediately; deferred
+	// passes do so at publish). Mark provenance unproven so a flush in
+	// between cannot certify the stale graph.
+	s.invalidateVectorGeneration()
 	return nil
 }
 

@@ -474,3 +474,219 @@ func TestHNSWIndex_Search(t *testing.T) {
 		t.Errorf("expected at most 3 results, got %d", len(results))
 	}
 }
+
+// --- Generation provenance (#251) ---
+// The manifest generation must describe the DB state the graph was built
+// from: captured by the sync that built it, invalidated by any mutation
+// the graph has not been reconciled with, and never recomputed at flush.
+
+func generationTestIndex(t *testing.T, s *Store) *hnswIndex {
+	t.Helper()
+	idx, err := newHNSWIndex(3, 16, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx.persistPath = filepath.Join(t.TempDir(), "vectors.hnsw")
+	s.SetVectorIndex(idx)
+	return idx
+}
+
+func chunkIDs(t *testing.T, s *Store) []int64 {
+	t.Helper()
+	rows, err := s.db.Query(`SELECT id FROM chunks ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+func TestFullSyncStampsGenerationWithoutFlush(t *testing.T) {
+	s := newTestStore(t)
+	insertVecDoc(t, s, "doc", [][]float32{{1, 0, 0}, {0, 1, 0}})
+	idx := generationTestIndex(t, s)
+
+	if _, err := s.syncVectorIndexFullContext(context.Background()); err != nil {
+		t.Fatalf("full sync: %v", err)
+	}
+	current, err := s.vectorGenerationContext(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.ManifestGeneration(); got != current {
+		t.Errorf("generation after full sync = %q, want DB generation %q", got, current)
+	}
+}
+
+func TestPersistInvalidatesGenerationAndFlushDoesNotCertify(t *testing.T) {
+	s := newTestStore(t)
+	insertVecDoc(t, s, "doc", [][]float32{{1, 0, 0}})
+	idx := generationTestIndex(t, s)
+	ctx := context.Background()
+	if _, err := s.syncVectorIndexFullContext(ctx); err != nil {
+		t.Fatalf("full sync: %v", err)
+	}
+	proven := idx.ManifestGeneration()
+	if proven == "" {
+		t.Fatal("full sync must prove generation")
+	}
+	chunkID := chunkIDs(t, s)[0]
+
+	// Deferred-style persist: DB moves on, graph does not.
+	if err := s.PersistChunkEmbeddingsBatchContext(ctx, []ChunkEmbeddingUpdate{{ChunkID: chunkID, Embedding: []float32{0, 1, 0}}}); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+	if got := idx.ManifestGeneration(); got != "" {
+		t.Fatalf("generation after unreconciled persist = %q, want unproven", got)
+	}
+
+	// Flush must stamp the unproven generation, not recompute from SQLite
+	// (the pre-#251 bug certified the stale graph as current here).
+	if err := s.FlushVectorIndex(ctx); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	reloaded, err := newHNSWIndex(3, 16, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reloaded.Load(idx.persistPath); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if got := reloaded.ManifestGeneration(); got == proven {
+		t.Errorf("flushed manifest generation = proven %q; stale graph was certified", got)
+	}
+
+	// Recovery on the reloaded index must rebuild and serve the NEW vector.
+	s.SetVectorIndex(reloaded)
+	if err := s.RecoverVectorIndex(ctx); err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	results, err := reloaded.Search([]float32{0, 1, 0}, 1)
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if len(results) != 1 || results[0].Score < 0.99 {
+		t.Errorf("recovered graph does not serve new vector: %+v", results)
+	}
+	current, err := s.vectorGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.ManifestGeneration(); got != current {
+		t.Errorf("generation after recovery = %q, want %q", got, current)
+	}
+}
+
+func TestIncrementalSyncReestablishesGeneration(t *testing.T) {
+	s := newTestStore(t)
+	insertVecDoc(t, s, "doc", [][]float32{{1, 0, 0}})
+	idx := generationTestIndex(t, s)
+	ctx := context.Background()
+	if _, err := s.syncVectorIndexFullContext(ctx); err != nil {
+		t.Fatalf("full sync: %v", err)
+	}
+	if idx.ManifestGeneration() == "" {
+		t.Fatal("precondition: generation proven after full sync")
+	}
+
+	insertVecDoc(t, s, "doc2", [][]float32{{0, 1, 0}})
+	// InsertChunk with an embedding invalidates; incremental adds the
+	// missing id and re-establishes provenance.
+	if _, err := s.SyncVectorIndexIncrementalContext(ctx); err != nil {
+		t.Fatalf("incremental sync: %v", err)
+	}
+	current, err := s.vectorGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.ManifestGeneration(); got != current {
+		t.Errorf("generation after incremental = %q, want %q", got, current)
+	}
+	if idx.Len() != 2 {
+		t.Errorf("graph len = %d, want 2", idx.Len())
+	}
+}
+
+func TestAddAndClearInvalidateGeneration(t *testing.T) {
+	s := newTestStore(t)
+	insertVecDoc(t, s, "doc", [][]float32{{1, 0, 0}})
+	idx := generationTestIndex(t, s)
+	ctx := context.Background()
+	if _, err := s.syncVectorIndexFullContext(ctx); err != nil {
+		t.Fatalf("full sync: %v", err)
+	}
+	if idx.ManifestGeneration() == "" {
+		t.Fatal("precondition: generation proven")
+	}
+	if err := idx.Add(9999, []float32{0, 0, 1}); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if got := idx.ManifestGeneration(); got != "" {
+		t.Errorf("generation after bare Add = %q, want unproven", got)
+	}
+	if _, err := s.syncVectorIndexFullContext(ctx); err != nil {
+		t.Fatalf("full sync again: %v", err)
+	}
+	if err := idx.Clear(); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	if got := idx.ManifestGeneration(); got != "" {
+		t.Errorf("generation after Clear = %q, want unproven", got)
+	}
+}
+
+func TestCancelledFullSyncLeavesGenerationAndGraph(t *testing.T) {
+	s := newTestStore(t)
+	insertVecDoc(t, s, "doc", [][]float32{{1, 0, 0}})
+	idx := generationTestIndex(t, s)
+	ctx := context.Background()
+	if _, err := s.syncVectorIndexFullContext(ctx); err != nil {
+		t.Fatalf("full sync: %v", err)
+	}
+	insertVecDoc(t, s, "doc2", [][]float32{{0, 1, 0}})
+	// InsertChunk already invalidated provenance; the cancelled sync must
+	// leave generation and graph exactly as they were (candidate discarded,
+	// never published).
+	before := idx.ManifestGeneration()
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := s.syncVectorIndexFullContext(cancelled); err == nil {
+		t.Fatal("cancelled full sync must error")
+	}
+	if got := idx.ManifestGeneration(); got != before {
+		t.Errorf("generation after cancelled sync = %q, want unchanged %q", got, before)
+	}
+	if idx.Len() != 1 {
+		t.Errorf("graph len after cancelled sync = %d, want 1 (candidate discarded)", idx.Len())
+	}
+}
+
+func TestEmptyDBGenerationIsProvenEmptyHash(t *testing.T) {
+	s := newTestStore(t)
+	idx := generationTestIndex(t, s)
+	ctx := context.Background()
+	if _, err := s.syncVectorIndexFullContext(ctx); err != nil {
+		t.Fatalf("full sync on empty DB: %v", err)
+	}
+	if got := idx.ManifestGeneration(); got != emptyVectorGeneration {
+		t.Errorf("empty-DB generation = %q, want %q", got, emptyVectorGeneration)
+	}
+	// Recovery must not loop or warn on proven-empty.
+	if err := s.RecoverVectorIndex(ctx); err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if w := idx.Warning(); w != "" {
+		t.Errorf("proven-empty recovery warned: %q", w)
+	}
+}
