@@ -173,6 +173,12 @@ func TestMarkdownSkipCheckFailureContinuesAndCounts(t *testing.T) {
 	if report.Failed != 3 {
 		t.Errorf("report.Failed = %d, want 3 (1 scan + 2 skip check)", report.Failed)
 	}
+	// Each failure also WARNs (failFile emits the line and counts it):
+	// the skip-check policy promises a visible per-file diagnostic, not a
+	// silent count.
+	if report.Warnings != 3 {
+		t.Errorf("report.Warnings = %d, want 3 (1 scan + 2 skip check WARNs)", report.Warnings)
+	}
 	var persistence int
 	for _, e := range report.Errors {
 		if e.Kind == "persistence" {
