@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 
 	"gopkg.in/yaml.v3"
 )
@@ -26,11 +25,21 @@ func parserOverrideDir() string {
 }
 
 // isAbsentOverride reports whether err means "no override file/dir here".
-// Windows maps ENOTDIR (ERROR_PATH_NOT_FOUND) onto fs.ErrNotExist, so an
-// explicit ENOTDIR check must win: a path that exists as a plain file where
-// a directory is expected is a broken override setup, not an absent one.
-func isAbsentOverride(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)
+// On Windows this cannot be told from the error alone: a missing file and
+// a plain file where a directory is expected both surface as
+// ERROR_PATH_NOT_FOUND, which Go maps onto both fs.ErrNotExist and
+// syscall.ENOTDIR. Existence is therefore checked on disk: only a path
+// that is actually there counts as present-but-unreadable.
+func isAbsentOverride(path string, err error) bool {
+	if !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	// The path exists (e.g. a plain file where a directory is expected):
+	// present-but-unreadable, not absent.
+	if _, statErr := os.Stat(path); statErr == nil {
+		return false
+	}
+	return true
 }
 
 // warnOverrideUnreadable surfaces override files that exist but cannot be
@@ -38,7 +47,7 @@ func isAbsentOverride(err error) bool {
 // override) would hide a real configuration problem behind a working-looking
 // sync. ENOENT stays silent — absence is the normal no-override case.
 func warnOverrideUnreadable(path string, err error, action string) {
-	if isAbsentOverride(err) {
+	if isAbsentOverride(path, err) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "WARN: parser override %s unreadable, %s: %v\n", path, action, err)
@@ -193,7 +202,7 @@ func processUserOverrides(overrideDir string, result *[]LoadedDef, seen map[stri
 	if err != nil {
 		// A missing override dir is the normal no-overrides case; anything
 		// else silently hiding every user override is worth a WARN.
-		if !isAbsentOverride(err) {
+		if !isAbsentOverride(overrideDir, err) {
 			fmt.Fprintf(os.Stderr, "WARN: parser override dir %s unreadable, skipping user overrides: %v\n", overrideDir, err)
 		}
 		return
