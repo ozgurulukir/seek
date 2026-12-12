@@ -228,7 +228,7 @@ seek sync                          # incremental index update then embed new chu
 seek sync --json                   # collection status/counts on stdout; progress on stderr
 seek sync --strict                 # also fail on unavailable sources or embeddings
 seek sync --no-embed               # index only (keyword-first: skip embedding entirely)
-seek sync --realtime               # force the realtime request batch (used by stop-hooks)
+seek sync --realtime               # force the realtime request batch (overrides config embedding.mode)
 seek sync <col> --path <p>         # validate <p> is inside <col>, then sync the whole collection
 seek embed [--force|-f] [--realtime|-r] [--batch|-b]
                                     # generate embeddings; auto → realtime locally
