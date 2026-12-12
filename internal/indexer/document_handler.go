@@ -73,7 +73,7 @@ const (
 )
 
 func (idx *Indexer) syncDocumentFile(col *store.Collection, f source.DocumentFile, ext extractor.Extractor) docSyncStatus {
-	unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
+	_, unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
 	if err != nil {
 		idx.recordFailure(f.Path, "persistence", err)
 		return docStatusFailed

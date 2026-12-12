@@ -57,7 +57,7 @@ func (idx *Indexer) syncCode(col *store.Collection) error {
 }
 
 func (idx *Indexer) indexCodeFile(col *store.Collection, file source.CodeFileInfo) (bool, error) {
-	unchanged, err := idx.skipUnchanged(col, file.Path, file.ContentHash, file.Mtime)
+	_, unchanged, err := idx.skipUnchanged(col, file.Path, file.ContentHash, file.Mtime)
 	if err != nil {
 		return false, fmt.Errorf("skip check %s: %w", file.Path, err)
 	}

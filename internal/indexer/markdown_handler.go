@@ -35,7 +35,7 @@ func (idx *Indexer) syncMarkdown(col *store.Collection) error {
 		if err := idx.ctx().Err(); err != nil {
 			return err
 		}
-		unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
+		_, unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
 		if err != nil {
 			return fmt.Errorf("markdown skip check %s: %w", f.Path, err)
 		}

@@ -5,6 +5,13 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(indexer): stop re-fetching the document during conversation sync**:
+  the conversation path loaded the existing document for the hash-based
+  skip check and then re-ran the same point SELECT before the delta parse.
+  `skipUnchanged` now returns the loaded document to every handler, so
+  each format pays one fetch per changed file; a missing row still means
+  a new file and a load failure still aborts the file with its
+  persistence error.
 - **fix(extractor,semantic,cmd): bound remote decodes and pin the WARN log
   prefix**: two remote responses were still decoded without a size limit —
   the semantic client's successful `/tag` response and the xberg client's
