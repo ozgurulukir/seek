@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 
 	"gopkg.in/yaml.v3"
 )
@@ -24,12 +25,20 @@ func parserOverrideDir() string {
 	return filepath.Join(home, ".config", "seek", "parsers")
 }
 
+// isAbsentOverride reports whether err means "no override file/dir here".
+// Windows maps ENOTDIR (ERROR_PATH_NOT_FOUND) onto fs.ErrNotExist, so an
+// explicit ENOTDIR check must win: a path that exists as a plain file where
+// a directory is expected is a broken override setup, not an absent one.
+func isAbsentOverride(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)
+}
+
 // warnOverrideUnreadable surfaces override files that exist but cannot be
 // read: silently falling back to the embedded schema (or skipping the
 // override) would hide a real configuration problem behind a working-looking
 // sync. ENOENT stays silent — absence is the normal no-override case.
 func warnOverrideUnreadable(path string, err error, action string) {
-	if errors.Is(err, fs.ErrNotExist) {
+	if isAbsentOverride(err) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "WARN: parser override %s unreadable, %s: %v\n", path, action, err)
@@ -184,7 +193,7 @@ func processUserOverrides(overrideDir string, result *[]LoadedDef, seen map[stri
 	if err != nil {
 		// A missing override dir is the normal no-overrides case; anything
 		// else silently hiding every user override is worth a WARN.
-		if !errors.Is(err, fs.ErrNotExist) {
+		if !isAbsentOverride(err) {
 			fmt.Fprintf(os.Stderr, "WARN: parser override dir %s unreadable, skipping user overrides: %v\n", overrideDir, err)
 		}
 		return
