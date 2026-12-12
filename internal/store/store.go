@@ -88,22 +88,15 @@ func (s *Store) vector() VectorIndex {
 }
 
 // FlushVectorIndex publishes the vector graph and its manifest before the
-// database is closed. The generation is calculated from the persisted
-// embeddings so a restart can reject a stale graph instead of returning ghost
-// vector hits.
-func (s *Store) FlushVectorIndex(ctx context.Context) error {
+// database is closed. The manifest stamps the generation the graph was
+// built from (captured by the sync that built it, "" when unproven) — never
+// a value recomputed from SQLite here, which would certify a stale graph
+// as current whenever DB and graph drifted before the flush.
+func (s *Store) FlushVectorIndex(_ context.Context) error {
 	if s.vector() == nil {
 		return nil
 	}
 	var errs []error
-	if metadata, ok := s.vector().(VectorIndexMetadata); ok {
-		generation, err := s.vectorGenerationContext(ctx)
-		if err != nil {
-			return fmt.Errorf("calculate vector generation: %w", err)
-		} else {
-			metadata.SetManifestGeneration(generation)
-		}
-	}
 	if flusher, ok := s.vector().(VectorIndexFlusher); ok {
 		if err := flusher.Flush(); err != nil {
 			errs = append(errs, fmt.Errorf("flush vector index: %w", err))
@@ -133,9 +126,10 @@ func (s *Store) RecoverVectorIndex(ctx context.Context) error {
 	}
 	recovery, needsRecovery := s.vector().(VectorIndexRecovery)
 	needsRebuild := needsRecovery && recovery.NeedsRebuild()
-	if !needsRebuild && metadata.ManifestGeneration() == "" {
-		return nil
-	}
+	// An empty generation is unproven provenance (never synced, or
+	// invalidated by an unreconciled mutation): treat it as a mismatch and
+	// rebuild below, which stamps the real generation. The hash of an
+	// empty DB is sha256("") ≠ "", so this cannot loop.
 	current, err := s.vectorGenerationContext(ctx)
 	if err != nil {
 		return fmt.Errorf("read vector generation: %w", err)
@@ -143,19 +137,55 @@ func (s *Store) RecoverVectorIndex(ctx context.Context) error {
 	if !needsRebuild && current == metadata.ManifestGeneration() {
 		return nil
 	}
+	// Unproven provenance over an empty DB and empty graph needs no
+	// rebuild — there is nothing to build from or clear. Stamp the empty
+	// generation silently so later opens take the fast path.
+	if !needsRebuild && metadata.ManifestGeneration() == "" && current == emptyVectorGeneration && s.vector().Len() == 0 {
+		metadata.SetManifestGeneration(current)
+		return nil
+	}
 	previous := metadata.ManifestGeneration()
+	// A fresh, never-loaded, empty graph carries no provenance claim:
+	// materializing it from SQLite is best-effort. If the persisted
+	// embeddings cannot enter this graph (e.g. dimension/profile drift),
+	// recovery must not fail the whole open — lexical search does not need
+	// the graph, and vector search falls back to a linear scan behind the
+	// profile gate, which owns the mismatch error. A loaded or
+	// previously-proven graph (Len > 0, or needsRebuild) rebuilds strictly.
+	materializeOnly := !needsRebuild && previous == "" && s.vector().Len() == 0
 	if err := s.vector().Clear(); err != nil {
 		return fmt.Errorf("clear stale vector index: %w", err)
 	}
+	var rebuildWarning string
 	if needsRebuild {
-		metadata.SetWarning(fmt.Sprintf("vector index rebuilt from persisted embeddings: %s", recoveryReason(previous)))
+		rebuildWarning = fmt.Sprintf("vector index rebuilt from persisted embeddings: %s", recoveryReason(previous))
 	} else {
-		metadata.SetWarning(fmt.Sprintf("vector index rebuilt because persisted embeddings changed (generation %s -> %s)", previous, current))
+		rebuildWarning = fmt.Sprintf("vector index rebuilt because persisted embeddings changed (generation %s -> %s)", previous, current)
 	}
+	// Preserve any warning cross-validation already raised (e.g. a
+	// fingerprint divergence the rebuild does not fix).
+	priorWarning := ""
+	if w, ok := s.vector().(VectorIndexWarning); ok {
+		priorWarning = w.Warning()
+	}
+	if priorWarning != "" {
+		rebuildWarning = priorWarning + "; " + rebuildWarning
+	}
+	metadata.SetWarning(rebuildWarning)
 	if _, err := s.syncVectorIndexFullContext(ctx); err != nil {
+		if materializeOnly {
+			failureWarning := fmt.Sprintf("vector index left empty (persisted embeddings not materialized): %v; vector search falls back to linear scan", err)
+			if priorWarning != "" {
+				failureWarning = priorWarning + "; " + failureWarning
+			}
+			metadata.SetWarning(failureWarning)
+			return nil
+		}
 		return fmt.Errorf("rebuild stale vector index: %w", err)
 	}
-	metadata.SetManifestGeneration(current)
+	// No SetManifestGeneration(current) here: the rebuild captured the
+	// generation of the state it actually scanned, which may be newer
+	// than the pre-rebuild `current` if the DB changed during the rebuild.
 	if needsRecovery {
 		recovery.SetNeedsRebuild(false)
 	}

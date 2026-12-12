@@ -552,6 +552,10 @@ func (s *Store) RestoreEmbeddingSpace(ctx context.Context, backup *EmbeddingSpac
 	if backup == nil {
 		return nil
 	}
+	// The restore rewrites chunks wholesale (bypassing purge/Persist); the
+	// post-commit full sync re-establishes provenance, and if it fails the
+	// graph must not keep certifying the pre-restore DB state.
+	s.invalidateVectorGeneration()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin embedding space restore: %w", err)

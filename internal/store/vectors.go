@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"math"
 
 	"github.com/viterin/vek/vek32"
@@ -36,8 +37,14 @@ type pendingEmbedding struct {
 // blobs included) so keyset pagination callers can detect the last batch, and
 // lastScannedID reports the highest row id seen so pagination advances even
 // through all-empty batches. errPrefix names the caller in row-iteration errors.
-func drainPendingEmbeddings(rows *sql.Rows, errPrefix string) (items []pendingEmbedding, scanned int, lastScannedID int64, err error) {
+//
+// When h is non-nil it is fed every scanned row (id LE ‖ blob, empty blobs
+// included) in scan order — the exact input vectorGenerationContext hashes —
+// so a full sync can capture the generation of the state it is building from
+// without a second scan. Callers that only load missing rows pass nil.
+func drainPendingEmbeddings(rows *sql.Rows, errPrefix string, h hash.Hash) (items []pendingEmbedding, scanned int, lastScannedID int64, err error) {
 	items = make([]pendingEmbedding, 0)
+	var idBuf [8]byte
 	for rows.Next() {
 		var chunkID int64
 		var embBlob []byte
@@ -47,6 +54,11 @@ func drainPendingEmbeddings(rows *sql.Rows, errPrefix string) (items []pendingEm
 		}
 		scanned++
 		lastScannedID = chunkID
+		if h != nil {
+			binary.LittleEndian.PutUint64(idBuf[:], uint64(chunkID))
+			_, _ = h.Write(idBuf[:])
+			_, _ = h.Write(embBlob)
+		}
 		if len(embBlob) == 0 {
 			continue
 		}
@@ -104,6 +116,10 @@ func (s *Store) syncVectorIndexFullContext(ctx context.Context) (int, error) {
 	// embedding table in memory.
 	const fullSyncBatch = 500
 	added := 0
+	// Capture the generation of the state being scanned, in the same pass
+	// that builds the candidate: the published graph and its generation
+	// then always describe the same DB snapshot.
+	generationHash := sha256.New()
 	lastID := int64(math.MinInt64)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -116,7 +132,7 @@ func (s *Store) syncVectorIndexFullContext(ctx context.Context) (int, error) {
 			return added, err
 		}
 
-		items, scanned, batchLastID, err := drainPendingEmbeddings(rows, "sync vector index rows")
+		items, scanned, batchLastID, err := drainPendingEmbeddings(rows, "sync vector index rows", generationHash)
 		if err != nil {
 			return added, err
 		}
@@ -135,10 +151,16 @@ func (s *Store) syncVectorIndexFullContext(ctx context.Context) (int, error) {
 			break
 		}
 	}
+	generation := hex.EncodeToString(generationHash.Sum(nil))
 	if replace {
+		if candidate, ok := target.(*hnswIndex); ok {
+			candidate.generation = generation
+		}
 		if err := publishVectorIndexRebuild(current, target); err != nil {
 			return added, fmt.Errorf("publish vector index rebuild: %w", err)
 		}
+	} else if metadata, ok := target.(VectorIndexMetadata); ok {
+		metadata.SetManifestGeneration(generation)
 	}
 	return added, nil
 }
@@ -167,6 +189,7 @@ func (s *Store) purgeVectorEntries(ctx context.Context, q vectorRowQuerier, quer
 		return fmt.Errorf("scan vector entries to purge: %w", err)
 	}
 	defer rows.Close()
+	found := false
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -175,6 +198,7 @@ func (s *Store) purgeVectorEntries(ctx context.Context, q vectorRowQuerier, quer
 		if err := rows.Scan(&id); err != nil {
 			return fmt.Errorf("scan vector purge id: %w", err)
 		}
+		found = true
 		if !idx.Contains(id) {
 			continue
 		}
@@ -190,6 +214,38 @@ func (s *Store) purgeVectorEntries(ctx context.Context, q vectorRowQuerier, quer
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("iterate vector purge ids: %w", err)
 	}
+	if found {
+		// Embedded rows are about to leave the DB; until a sync reconciles
+		// the graph, its generation no longer describes DB state. Safe
+		// direction: a rolled-back transaction only costs a rebuild.
+		s.invalidateVectorGeneration()
+	}
+	return nil
+}
+
+// invalidateVectorGeneration marks the live graph's generation unproven.
+// Every DB mutation the graph has not been reconciled with must call this;
+// recovery rebuilds from an unproven ("") generation instead of trusting it.
+func (s *Store) invalidateVectorGeneration() {
+	if metadata, ok := s.vector().(VectorIndexMetadata); ok {
+		metadata.SetManifestGeneration("")
+	}
+}
+
+// establishVectorGeneration stamps the current DB generation as the graph's
+// provenance. Callers must only invoke it after a sync that reconciled the
+// graph with the DB (full rebuild, or incremental with every DB id present
+// and no surplus entries).
+func (s *Store) establishVectorGeneration(ctx context.Context) error {
+	metadata, ok := s.vector().(VectorIndexMetadata)
+	if !ok {
+		return nil
+	}
+	generation, err := s.vectorGenerationContext(ctx)
+	if err != nil {
+		return fmt.Errorf("calculate vector generation: %w", err)
+	}
+	metadata.SetManifestGeneration(generation)
 	return nil
 }
 
@@ -246,6 +302,18 @@ func (s *Store) SyncVectorIndexIncrementalContext(ctx context.Context) (int, err
 	}
 
 	if len(missingIDs) == 0 {
+		// Nothing to add. If provenance was invalidated since the graph was
+		// built, re-establish it — but only when the graph provably covers
+		// the DB set (Len == dbCount with every DB id contained, per the
+		// scan above). Surplus entries fall through to the Len>dbCount
+		// heuristic on a later pass; replaced vectors for existing ids are
+		// healed by the full syncs that own replacements (force passes and
+		// PublishChunkEmbeddingsBatchContext), never by this ID-only scan.
+		if metadata, ok := s.vector().(VectorIndexMetadata); ok && metadata.ManifestGeneration() == "" && s.vector().Len() == dbCount {
+			if err := s.establishVectorGeneration(ctx); err != nil {
+				return 0, err
+			}
+		}
 		return 0, nil
 	}
 
@@ -275,7 +343,7 @@ func (s *Store) SyncVectorIndexIncrementalContext(ctx context.Context) (int, err
 			return added, fmt.Errorf("load embeddings batch: %w", err)
 		}
 
-		items, _, _, err := drainPendingEmbeddings(rows, "load embeddings batch rows")
+		items, _, _, err := drainPendingEmbeddings(rows, "load embeddings batch rows", nil)
 		if err != nil {
 			return added, err
 		}
@@ -287,8 +355,22 @@ func (s *Store) SyncVectorIndexIncrementalContext(ctx context.Context) (int, err
 		}
 	}
 
+	// Every missing id is now in the graph. Re-establish provenance only
+	// when the graph size matches the DB embedded set exactly (no ghost
+	// surplus); otherwise leave it unproven for recovery to rebuild.
+	if metadata, ok := s.vector().(VectorIndexMetadata); ok && metadata.ManifestGeneration() == "" && s.vector().Len() == dbCount {
+		if err := s.establishVectorGeneration(ctx); err != nil {
+			return added, err
+		}
+	}
+
 	return added, nil
 }
+
+// emptyVectorGeneration is the vectorGeneration of a DB with no embedded
+// chunks: sha256 of no input. It differs from "" (unproven provenance), so
+// an empty-but-proven graph does not rebuild on every open.
+var emptyVectorGeneration = hex.EncodeToString(sha256.New().Sum(nil))
 
 func (s *Store) vectorGenerationContext(ctx context.Context) (string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL ORDER BY id`)

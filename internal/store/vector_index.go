@@ -82,8 +82,12 @@ type hnswIndex struct {
 	persistPath       string
 	warning           string
 	configFingerprint string
-	generation        string
-	needsRebuild      bool
+	// generation is the vectorGeneration hash of the DB state this graph
+	// was built from, captured at publish time by the sync that built it.
+	// "" means unproven (never synced, or invalidated by a mutation the
+	// graph has not been reconciled with); recovery treats it as stale.
+	generation   string
+	needsRebuild bool
 }
 
 type vectorManifest struct {
@@ -130,6 +134,10 @@ func (h *hnswIndex) Add(id int64, vector []float32) error {
 	}
 	h.graph.Add(hnsw.MakeNode(id, vector))
 	h.dirty = true
+	// A bare Add does not prove the graph matches SQLite (the caller may
+	// not have persisted this vector, and other DB rows may have changed):
+	// the generation is unproven until a sync reconciles graph and DB.
+	h.generation = ""
 	return nil
 }
 
@@ -167,9 +175,13 @@ func publishVectorIndexRebuild(current, candidate VectorIndex) error {
 		}
 		candidateIndex.mu.RLock()
 		graph := candidateIndex.graph
+		generation := candidateIndex.generation
 		candidateIndex.mu.RUnlock()
 		currentIndex.mu.Lock()
 		currentIndex.graph = graph
+		// The generation travels with the graph: it is the hash of the DB
+		// state the candidate was built from, captured during its scan.
+		currentIndex.generation = generation
 		currentIndex.dirty = true
 		currentIndex.mu.Unlock()
 		return nil
@@ -239,6 +251,7 @@ func (h *hnswIndex) Clear() error {
 	g.Distance = hnsw.CosineDistance
 	h.graph = g
 	h.dirty = true
+	h.generation = ""
 	return nil
 }
 
@@ -264,8 +277,12 @@ func (h *hnswIndex) Save(path string) error {
 		return fmt.Errorf("atomically replace hnsw index: %w", err)
 	}
 	manifest, err := json.Marshal(vectorManifest{
-		Backend:           "hnsw",
-		Version:           2,
+		Backend: "hnsw",
+		// Version 3 stamps the generation the graph was built from
+		// (provenance), unlike v2 which was recomputed from SQLite at
+		// flush time and could certify a stale graph as current. Rejecting
+		// v2 here forces a one-time rebuild that re-proves provenance.
+		Version:           3,
 		Dimension:         h.dim,
 		M:                 h.m,
 		EFSearch:          h.efSearch,
@@ -294,8 +311,8 @@ func (h *hnswIndex) Load(path string) error {
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
 		return fmt.Errorf("parse hnsw manifest: %w", err)
 	}
-	if manifest.Backend != "hnsw" || manifest.Version != 2 || manifest.Dimension != h.dim || manifest.M != h.m || manifest.EFSearch != h.efSearch || (h.configFingerprint != "" && manifest.ConfigFingerprint != h.configFingerprint) {
-		return fmt.Errorf("hnsw manifest mismatch: got backend=%q version=%d dimension=%d m=%d ef_search=%d fingerprint=%q, want backend=hnsw version=2 dimension=%d m=%d ef_search=%d fingerprint=%q", manifest.Backend, manifest.Version, manifest.Dimension, manifest.M, manifest.EFSearch, manifest.ConfigFingerprint, h.dim, h.m, h.efSearch, h.configFingerprint)
+	if manifest.Backend != "hnsw" || manifest.Version != 3 || manifest.Dimension != h.dim || manifest.M != h.m || manifest.EFSearch != h.efSearch || (h.configFingerprint != "" && manifest.ConfigFingerprint != h.configFingerprint) {
+		return fmt.Errorf("hnsw manifest mismatch: got backend=%q version=%d dimension=%d m=%d ef_search=%d fingerprint=%q, want backend=hnsw version=3 dimension=%d m=%d ef_search=%d fingerprint=%q", manifest.Backend, manifest.Version, manifest.Dimension, manifest.M, manifest.EFSearch, manifest.ConfigFingerprint, h.dim, h.m, h.efSearch, h.configFingerprint)
 	}
 	f, err := os.Open(path)
 	if err != nil {
