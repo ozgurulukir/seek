@@ -15,12 +15,17 @@ import (
 // Only non-test sources are scanned; tests may quote the old spellings
 // when asserting the normalized output. The match is a deliberately
 // strict case-insensitive substring: any literal "warning:" in non-test
-// source trips it, including comments — paraphrase instead. main.go is
-// included because it is the only non-test source at the repo root and
-// logs to stderr; third_party/ is excluded as vendored leaf code outside
-// seek's log surface.
+// source trips it, including comments — paraphrase instead. Root-level
+// .go files (main.go today) are included via glob so a future root source
+// cannot silently escape the guard; third_party/ is excluded as vendored
+// leaf code outside seek's log surface.
 func TestWarnPrefixConvention(t *testing.T) {
-	roots := []string{"cmd", "internal", "main.go"}
+	roots := []string{"cmd", "internal"}
+	rootGoFiles, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob root go files: %v", err)
+	}
+	roots = append(roots, rootGoFiles...)
 	var offenders []string
 	for _, root := range roots {
 		walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {

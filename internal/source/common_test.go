@@ -151,6 +151,8 @@ func TestImagePrefix(t *testing.T) {
 		want string
 	}{
 		{"uuid first eight pass through", "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "a1b2c3d4"},
+		{"exactly eight unchanged", "a1b2c3d4", "a1b2c3d4"},
+		{"empty stays empty", "", ""},
 		{"short id unchanged", "sess-1", "sess-1"},
 		{"multibyte runes keep rune budget", "éééééABCDE", "_____ABC"},
 		{"all multibyte truncates to underscores", "éééééééééé", "________"},
