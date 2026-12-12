@@ -13,9 +13,14 @@ import (
 // and "warning:" spellings were normalized away once and nothing pinned
 // them, so a regression would fragment grep-driven triage ("grep WARN").
 // Only non-test sources are scanned; tests may quote the old spellings
-// when asserting the normalized output.
+// when asserting the normalized output. The match is a deliberately
+// strict case-insensitive substring: any literal "warning:" in non-test
+// source trips it, including comments — paraphrase instead. main.go is
+// included because it is the only non-test source at the repo root and
+// logs to stderr; third_party/ is excluded as vendored leaf code outside
+// seek's log surface.
 func TestWarnPrefixConvention(t *testing.T) {
-	roots := []string{"cmd", "internal"}
+	roots := []string{"cmd", "internal", "main.go"}
 	var offenders []string
 	for _, root := range roots {
 		walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {

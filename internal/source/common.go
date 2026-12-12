@@ -82,6 +82,19 @@ func sanitizeImagePrefix(s string) string {
 	}, s)
 }
 
+// imagePrefix derives the 8-character image-cache prefix for a session or
+// conversation id. Sanitizing must come first: the sanitized output is
+// pure ASCII, so truncating it by bytes cannot split a multi-byte rune
+// (truncating first could, and would let the prefix budget depend on byte
+// position rather than rune count). ASCII/UUID ids are unaffected.
+func imagePrefix(id string) string {
+	s := sanitizeImagePrefix(id)
+	if len(s) > 8 {
+		s = s[:8]
+	}
+	return s
+}
+
 // hashFileContext returns the SHA-256 hex digest of a file's bytes. The
 // Claude and Codex scanners use it so the incremental skip compares content,
 // not just mtime — an in-place edit that preserves the timestamp must still
