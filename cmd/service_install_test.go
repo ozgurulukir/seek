@@ -34,14 +34,21 @@ func requiresLinux(t *testing.T) {
 
 // stubBinDir writes fake control executables into a directory prepended to
 // PATH. Each stub appends its argv (space-joined, one line per invocation)
-// to a sibling .calls file and exits with $FAKE_EXIT (default 0), so tests
-// can assert both the invoked subcommands and the failure branches.
+// to a sibling .calls file and exits with the nth entry of $FAKE_EXIT_SEQ
+// (n = invocation count so far, 1-based) when that variable is set, else
+// $FAKE_EXIT (default 0), so tests can assert both the invoked subcommands
+// and scripted per-call failure branches.
 func stubBinDir(t *testing.T, names ...string) string {
 	t.Helper()
 	dir := t.TempDir()
 	for _, name := range names {
 		calls := filepath.Join(dir, name+".calls")
-		script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + calls + "'\nexit ${FAKE_EXIT:-0}\n"
+		script := "#!/bin/sh\n" +
+			"printf '%s\\n' \"$*\" >> '" + calls + "'\n" +
+			"n=$(wc -l < '" + calls + "')\n" +
+			"code=$(echo $FAKE_EXIT_SEQ | awk -v n=\"$n\" '{ if (n <= NF) print $n }')\n" +
+			"if [ -n \"$code\" ]; then exit \"$code\"; fi\n" +
+			"exit ${FAKE_EXIT:-0}\n"
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -160,6 +167,21 @@ func TestStartLinuxServiceSurfacesDaemonReloadFailure(t *testing.T) {
 	}
 }
 
+// TestStartLinuxServiceSurfacesEnableFailure covers the arm where the units
+// are written and daemon-reload succeeds but enable --now fails: without this
+// surfacing, start would print success while the timer never runs.
+func TestStartLinuxServiceSurfacesEnableFailure(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubBinDir(t, "systemctl")
+	t.Setenv("FAKE_EXIT_SEQ", "0 1")
+
+	err := startLinuxService(testServiceBinary(t), 900)
+	if err == nil || !strings.Contains(err.Error(), "systemctl enable seek.timer") {
+		t.Fatalf("startLinuxService = %v, want the enable failure after a clean daemon-reload", err)
+	}
+}
+
 func TestStartDarwinServiceInstallsPlistAndBootstraps(t *testing.T) {
 	requiresLinux(t)
 	home := confineHome(t)
@@ -225,6 +247,21 @@ func TestStartDarwinServiceSurfacesBootstrapFailure(t *testing.T) {
 	}
 }
 
+// TestStartDarwinServiceSurfacesBootstrapFailureAfterCleanBootout pins that
+// the bootstrap failure surfaces even when the preceding bootout succeeded —
+// the tolerated-failure arm must not swallow the mandatory one behind it.
+func TestStartDarwinServiceSurfacesBootstrapFailureAfterCleanBootout(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubBinDir(t, "launchctl")
+	t.Setenv("FAKE_EXIT_SEQ", "0 1")
+
+	err := startDarwinService(testServiceBinary(t), 900)
+	if err == nil || !strings.Contains(err.Error(), "launchctl bootstrap") {
+		t.Fatalf("startDarwinService = %v, want the bootstrap failure after a clean bootout", err)
+	}
+}
+
 func TestStartWindowsServiceSchedulesTask(t *testing.T) {
 	requiresLinux(t)
 	confineHome(t)
@@ -245,6 +282,21 @@ func TestStartWindowsServiceSchedulesTask(t *testing.T) {
 	action := "/TR " + escapeWindowsArg(bin) + " sync"
 	if !strings.Contains(calls[0], action) {
 		t.Errorf("schtasks argv = %q, want the escaped action %q", calls[0], action)
+	}
+}
+
+// TestStartWindowsServiceSurfacesCreateFailure covers the /Create failure
+// arm: without this surfacing, start would print success while the task was
+// never scheduled.
+func TestStartWindowsServiceSurfacesCreateFailure(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubBinDir(t, "schtasks")
+	t.Setenv("FAKE_EXIT", "1")
+
+	err := startWindowsService(testServiceBinary(t), 900)
+	if err == nil || !strings.Contains(err.Error(), "schtasks create") {
+		t.Fatalf("startWindowsService = %v, want the schtasks create failure", err)
 	}
 }
 
@@ -465,6 +517,21 @@ func TestStopWindowsServiceDeletesTask(t *testing.T) {
 	}
 	if !strings.Contains(out, "Service stopped and removed from Task Scheduler.") {
 		t.Errorf("output = %q, want the stopped confirmation", out)
+	}
+}
+
+// TestStopWindowsServiceSurfacesDeleteFailure covers the arm where /Query
+// finds the task but /Delete fails: the service keeps running, so stop must
+// report the failure instead of printing success.
+func TestStopWindowsServiceSurfacesDeleteFailure(t *testing.T) {
+	requiresLinux(t)
+	confineHome(t)
+	stubBinDir(t, "schtasks")
+	t.Setenv("FAKE_EXIT_SEQ", "0 1")
+
+	err := stopWindowsService()
+	if err == nil || !strings.Contains(err.Error(), "schtasks delete") {
+		t.Fatalf("stopWindowsService = %v, want the schtasks delete failure after a clean /Query", err)
 	}
 }
 
