@@ -136,7 +136,7 @@ func (c *McpCmd) Run(cfg *config.AppConfig) (err error) {
 // is deliberately degraded: it has no embedding clients, so vector search
 // fails the same way an unconfigured real run does.
 func buildMCPServer(db *store.Store, cfg *config.AppConfig) (*mcp.Server, error) {
-	if _, _, err := app.ConfigureVectorIndex(context.Background(), db, cfg); err != nil {
+	if _, err := app.ConfigureVectorIndex(context.Background(), db, cfg); err != nil {
 		return nil, err
 	}
 	db.ConfigureCompression(cfg.Config.Compression)

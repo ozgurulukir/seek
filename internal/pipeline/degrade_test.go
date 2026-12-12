@@ -66,6 +66,17 @@ func appConfigFor(t *testing.T, mutate func(*config.Config)) *config.AppConfig {
 	return cfg
 }
 
+// embedPendingFromConfig builds the configured provider and runs one embed
+// pass through a pipeline constructed over it — the shape callers get by
+// composing New with the config-built provider.
+func embedPendingFromConfig(ctx context.Context, cfg *config.AppConfig, db *store.Store, opts Options, log Logger) error {
+	provider, err := embed.NewProviderFromConfig(cfg)
+	if err != nil {
+		return err
+	}
+	return New(cfg, db, nil, provider).EmbedPendingContext(ctx, opts, log)
+}
+
 func TestEmbedPending_NoKey_SkipsWithWarning(t *testing.T) {
 	db := newPipelineStore(t)
 	cfg := appConfigFor(t, func(c *config.Config) {
@@ -76,7 +87,7 @@ func TestEmbedPending_NoKey_SkipsWithWarning(t *testing.T) {
 	})
 
 	var log captureLogger
-	err := EmbedPending(cfg, db, Options{}, &log)
+	err := embedPendingFromConfig(context.Background(), cfg, db, Options{}, &log)
 	if err != nil {
 		t.Fatalf("keyword-only sync must not fail, got: %v", err)
 	}
@@ -134,7 +145,7 @@ func TestEmbedPending_WithKey_EmbedsPending(t *testing.T) {
 	}
 
 	var log captureLogger
-	err := EmbedPending(cfg, db, Options{Realtime: true}, &log)
+	err := embedPendingFromConfig(context.Background(), cfg, db, Options{Realtime: true}, &log)
 	if err != nil {
 		t.Fatalf("embed pending: %v", err)
 	}
@@ -227,7 +238,7 @@ func TestEmbedPending_BatchFlagSelectsPath(t *testing.T) {
 
 	// Batch=false must take the realtime path (this is what --no-batch means).
 	var log captureLogger
-	if err := EmbedPending(cfg, db, Options{Batch: false}, &log); err != nil {
+	if err := embedPendingFromConfig(context.Background(), cfg, db, Options{Batch: false}, &log); err != nil {
 		t.Fatalf("embed pending: %v", err)
 	}
 	if realtimeHits == 0 {

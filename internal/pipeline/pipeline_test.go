@@ -261,7 +261,7 @@ func TestEmbedPending_HTTPContract(t *testing.T) {
 
 	// --batch on a provider without async batch support must fail before any
 	// /files request is made.
-	err = EmbedPendingContext(context.Background(), cfg, db, Options{Batch: true, VectorIndex: false}, testLogger{})
+	err = embedPendingFromConfig(context.Background(), cfg, db, Options{Batch: true, VectorIndex: false}, testLogger{})
 	if err == nil {
 		t.Fatal("--batch on unsupported provider should error")
 	}
@@ -273,7 +273,7 @@ func TestEmbedPending_HTTPContract(t *testing.T) {
 	}
 
 	// Plain `seek embed` (auto -> realtime) succeeds against /embeddings.
-	if err := EmbedPendingContext(context.Background(), cfg, db, Options{VectorIndex: false}, testLogger{}); err != nil {
+	if err := embedPendingFromConfig(context.Background(), cfg, db, Options{VectorIndex: false}, testLogger{}); err != nil {
 		t.Fatalf("plain embed should succeed: %v", err)
 	}
 	remaining, err := db.GetChunksWithoutEmbeddingContext(context.Background(), false)
