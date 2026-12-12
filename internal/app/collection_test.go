@@ -786,22 +786,3 @@ func TestCollectionServiceBackfill(t *testing.T) {
 		t.Fatal("Backfill of a missing collection should fail")
 	}
 }
-
-// TestRequiredPendingEmbeddings_ClassifiesImages pins the reset-verification
-// arithmetic: a text-only model does not count image chunks as required work
-// (they legitimately stay pending), while a multimodal model counts every
-// pending chunk.
-func TestRequiredPendingEmbeddings_ClassifiesImages(t *testing.T) {
-	textOnly := &CollectionService{cfg: indexCfg(t, "model-b", 768)}
-	if got := textOnly.requiredPendingEmbeddings(10, 3); got != 7 {
-		t.Fatalf("text-only required = %d, want 7 (images excluded)", got)
-	}
-	if got := textOnly.requiredPendingEmbeddings(10, 10); got != 0 {
-		t.Fatalf("text-only with only images pending = %d, want 0 (no restore)", got)
-	}
-	multimodal := &CollectionService{cfg: indexCfg(t, "model-b", 768)}
-	multimodal.cfg.Config.Embedding.Multimodal = true
-	if got := multimodal.requiredPendingEmbeddings(10, 3); got != 10 {
-		t.Fatalf("multimodal required = %d, want 10 (images included)", got)
-	}
-}

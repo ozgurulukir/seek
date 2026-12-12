@@ -195,6 +195,32 @@ func (p *Pipeline) EmbedPendingContext(ctx context.Context, opts Options, log Lo
 	return p.embedPendingContext(ctx, opts, log)
 }
 
+// CountEmbeddablePending reports how many pending chunks in opts' scope the
+// current embedding configuration is expected to embed, applying the same
+// skip rules as the pass itself: image chunks are skipped without multimodal
+// support, and the async provider batch is text-only. Reindex verification
+// counts through this method so its "embedding rebuild incomplete" decision
+// cannot drift from what the pass actually embeds.
+func (p *Pipeline) CountEmbeddablePending(ctx context.Context, opts Options) (int, error) {
+	if p == nil || p.cfg == nil || p.db == nil {
+		return 0, fmt.Errorf("embedding pipeline is not configured")
+	}
+	mode, _, err := SelectMode(p.cfg.Config.Embedding.Mode, opts.Realtime, opts.Batch, p.provider.Capabilities)
+	if err != nil {
+		// The pass itself would have failed with this error, so the
+		// verification that consults this count is unreachable then.
+		return 0, err
+	}
+	total, images, err := p.db.CountChunksWithoutEmbeddingContext(ctx, opts.CollectionID, store.CollectionType(opts.Type), opts.Force)
+	if err != nil {
+		return 0, fmt.Errorf("count embeddable pending: %w", err)
+	}
+	if mode == ModeBatch || !p.cfg.Config.Embedding.IsMultimodal() {
+		return total - images, nil
+	}
+	return total, nil
+}
+
 // embeddingSink is the per-pass destination for computed embeddings. A
 // deferred pass (force with the vector index enabled) persists batches to
 // SQLite only and publishes one complete graph at pass end via

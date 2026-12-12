@@ -289,16 +289,15 @@ func (s *CollectionService) reindexCollections(ctx context.Context, cols []store
 	}
 
 	if resetApplied {
-		// The verification only needs the pending-set size, so count instead
-		// of fetching full chunks: after a store-wide reset the pending set
-		// can be the entire corpus, and decoding all of its content just to
-		// classify images is wasted memory and time.
+		// The verification counts through the pipeline so the "rebuild
+		// incomplete" decision applies the same skip rules the pass just
+		// ran: a new skip rule changes the pass and this check together,
+		// instead of silently diverging here.
 		scope := int64(0)
 		if checkOthers {
 			scope = cols[0].ID
 		}
-		total, images, countErr := s.store.CountChunksWithoutEmbeddingContext(ctx, scope, "", false)
-		required := s.requiredPendingEmbeddings(total, images)
+		required, countErr := s.pipeline.CountEmbeddablePending(ctx, pipeline.Options{CollectionID: scope})
 		if countErr != nil || required > 0 {
 			if countErr == nil {
 				countErr = fmt.Errorf("%d supported chunks remain without embeddings", required)
@@ -315,17 +314,6 @@ func (s *CollectionService) restoreEmbeddingSpace(ctx context.Context, backup *s
 		return fmt.Errorf("%w; restore embedding space: %w", err, restoreErr)
 	}
 	return err
-}
-
-// requiredPendingEmbeddings reports how many pending chunks the current
-// embedding model is expected to embed: every chunk for a multimodal model,
-// everything except image chunks otherwise. (total, images) comes straight
-// from CountChunksWithoutEmbeddingContext.
-func (s *CollectionService) requiredPendingEmbeddings(total, images int) int {
-	if s.cfg != nil && s.cfg.Config.Embedding.IsMultimodal() {
-		return total
-	}
-	return total - images
 }
 
 func (s *CollectionService) embeddingResetNeeded(ctx context.Context) (bool, error) {
