@@ -719,3 +719,76 @@ func TestRecoverMaterializeOnlyToleratesDimensionDrift(t *testing.T) {
 		t.Errorf("generation = %q, want unproven (nothing was built)", got)
 	}
 }
+
+// TestIncrementalSyncDoesNotCertifyReplacedVector pins the value-drift hole
+// in ID-only provenance: a deferred persist that replaces the vector of an
+// ID already in the graph leaves Len == dbCount and no missing IDs, so the
+// incremental scan must NOT stamp the new DB hash onto the stale graph.
+// Only a full sync (which rebuilds values from SQLite) re-proves it.
+func TestIncrementalSyncDoesNotCertifyReplacedVector(t *testing.T) {
+	s := newTestStore(t)
+	insertVecDoc(t, s, "doc", [][]float32{{1, 0, 0}})
+	idx := generationTestIndex(t, s)
+	ctx := context.Background()
+	if _, err := s.syncVectorIndexFullContext(ctx); err != nil {
+		t.Fatalf("full sync: %v", err)
+	}
+	if idx.ManifestGeneration() == "" {
+		t.Fatal("precondition: generation proven after full sync")
+	}
+	chunkID := chunkIDs(t, s)[0]
+
+	if err := s.PersistChunkEmbeddingsBatchContext(ctx, []ChunkEmbeddingUpdate{{ChunkID: chunkID, Embedding: []float32{0, 1, 0}}}); err != nil {
+		t.Fatalf("persist replacement: %v", err)
+	}
+	if _, err := s.SyncVectorIndexIncrementalContext(ctx); err != nil {
+		t.Fatalf("incremental sync: %v", err)
+	}
+	if got := idx.ManifestGeneration(); got != "" {
+		t.Fatalf("generation after incremental over replaced vector = %q, want unproven (stale graph must not be certified)", got)
+	}
+
+	if _, err := s.syncVectorIndexFullContext(ctx); err != nil {
+		t.Fatalf("full sync healing: %v", err)
+	}
+	current, err := s.vectorGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idx.ManifestGeneration(); got != current {
+		t.Errorf("generation after full sync = %q, want %q", got, current)
+	}
+	results, err := idx.Search([]float32{0, 1, 0}, 1)
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if len(results) != 1 || results[0].Score < 0.99 {
+		t.Errorf("graph does not serve replaced vector after full sync: %+v", results)
+	}
+}
+
+// TestDeleteDocumentInvalidatesGeneration pins purge invalidation: deleting
+// a document with embedded chunks removes rows the proven graph still
+// describes, so provenance must drop to unproven until a sync reconciles.
+func TestDeleteDocumentInvalidatesGeneration(t *testing.T) {
+	s := newTestStore(t)
+	insertVecDoc(t, s, "doc", [][]float32{{1, 0, 0}})
+	idx := generationTestIndex(t, s)
+	ctx := context.Background()
+	if _, err := s.syncVectorIndexFullContext(ctx); err != nil {
+		t.Fatalf("full sync: %v", err)
+	}
+	if idx.ManifestGeneration() == "" {
+		t.Fatal("precondition: generation proven after full sync")
+	}
+	var docID int64
+	if err := s.db.QueryRow(`SELECT document_id FROM chunks LIMIT 1`).Scan(&docID); err != nil {
+		t.Fatalf("read doc id: %v", err)
+	}
+	if err := s.DeleteDocumentContext(ctx, docID); err != nil {
+		t.Fatalf("delete document: %v", err)
+	}
+	if got := idx.ManifestGeneration(); got != "" {
+		t.Errorf("generation after embedded delete = %q, want unproven", got)
+	}
+}

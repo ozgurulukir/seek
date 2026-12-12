@@ -25,8 +25,20 @@ type Store struct {
 	// a different vector space. Nil means no validation is enforced (e.g. the
 	// lightweight OpenStore path used by status/add/rm).
 	desiredProfile *EmbeddingProfile
-	closeOnce      sync.Once
-	closeErr       error
+	// vectorGenEpoch is bumped by every invalidateVectorGeneration call.
+	// Incremental sync captures it before its scans and refuses to stamp
+	// provenance if it moved mid-scan (a mutation landed between the ID
+	// scan and the generation hash). Guarded by the store's sequential
+	// mutation discipline (pipeline composition), not a lock.
+	vectorGenEpoch uint64
+	// vectorValuesStale is set when a persisted embedding replaces the
+	// vector of an ID already in the live graph: the ID-only incremental
+	// scan cannot see value drift, so it must not re-establish provenance
+	// until a full sync rebuilds the graph from SQLite. Cleared only by a
+	// successful full sync. Over-setting (rolled-back persist) is safe.
+	vectorValuesStale bool
+	closeOnce         sync.Once
+	closeErr          error
 }
 
 // maxSQLiteConns bounds the connection pool: enough for parallel readers,

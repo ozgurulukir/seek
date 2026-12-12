@@ -154,7 +154,7 @@ func (s *Store) syncVectorIndexFullContext(ctx context.Context) (int, error) {
 	generation := hex.EncodeToString(generationHash.Sum(nil))
 	if replace {
 		if candidate, ok := target.(*hnswIndex); ok {
-			candidate.generation = generation
+			candidate.SetManifestGeneration(generation)
 		}
 		if err := publishVectorIndexRebuild(current, target); err != nil {
 			return added, fmt.Errorf("publish vector index rebuild: %w", err)
@@ -162,6 +162,9 @@ func (s *Store) syncVectorIndexFullContext(ctx context.Context) (int, error) {
 	} else if metadata, ok := target.(VectorIndexMetadata); ok {
 		metadata.SetManifestGeneration(generation)
 	}
+	// The graph now matches the scanned DB state, replaced vectors
+	// included: any pending value drift is healed.
+	s.vectorValuesStale = false
 	return added, nil
 }
 
@@ -227,6 +230,7 @@ func (s *Store) purgeVectorEntries(ctx context.Context, q vectorRowQuerier, quer
 // Every DB mutation the graph has not been reconciled with must call this;
 // recovery rebuilds from an unproven ("") generation instead of trusting it.
 func (s *Store) invalidateVectorGeneration() {
+	s.vectorGenEpoch++
 	if metadata, ok := s.vector().(VectorIndexMetadata); ok {
 		metadata.SetManifestGeneration("")
 	}
@@ -235,8 +239,15 @@ func (s *Store) invalidateVectorGeneration() {
 // establishVectorGeneration stamps the current DB generation as the graph's
 // provenance. Callers must only invoke it after a sync that reconciled the
 // graph with the DB (full rebuild, or incremental with every DB id present
-// and no surplus entries).
-func (s *Store) establishVectorGeneration(ctx context.Context) error {
+// and no surplus entries). Two guards keep the stamp honest: a replaced
+// in-graph vector (vectorValuesStale) is invisible to the ID-only scan, and
+// any invalidation during the hash scan (epoch moved) means the stamp may
+// describe a DB state the scanned graph never matched — in both cases the
+// graph stays unproven for a full sync or recovery to rebuild.
+func (s *Store) establishVectorGeneration(ctx context.Context, epoch uint64) error {
+	if s.vectorValuesStale {
+		return nil
+	}
 	metadata, ok := s.vector().(VectorIndexMetadata)
 	if !ok {
 		return nil
@@ -244,6 +255,9 @@ func (s *Store) establishVectorGeneration(ctx context.Context) error {
 	generation, err := s.vectorGenerationContext(ctx)
 	if err != nil {
 		return fmt.Errorf("calculate vector generation: %w", err)
+	}
+	if s.vectorGenEpoch != epoch {
+		return nil
 	}
 	metadata.SetManifestGeneration(generation)
 	return nil
@@ -260,6 +274,9 @@ func (s *Store) SyncVectorIndexIncrementalContext(ctx context.Context) (int, err
 	if s.vector() == nil {
 		return 0, nil
 	}
+	// Provenance may only be re-established against the DB state scanned
+	// below; any invalidation after this point aborts the stamp.
+	epoch := s.vectorGenEpoch
 
 	if s.vector().Len() == 0 {
 		return s.syncVectorIndexFullContext(ctx)
@@ -305,12 +322,14 @@ func (s *Store) SyncVectorIndexIncrementalContext(ctx context.Context) (int, err
 		// Nothing to add. If provenance was invalidated since the graph was
 		// built, re-establish it — but only when the graph provably covers
 		// the DB set (Len == dbCount with every DB id contained, per the
-		// scan above). Surplus entries fall through to the Len>dbCount
-		// heuristic on a later pass; replaced vectors for existing ids are
-		// healed by the full syncs that own replacements (force passes and
+		// scan above) and no in-graph vector was replaced underneath it
+		// (vectorValuesStale: ID equality cannot prove value equality).
+		// Surplus entries fall through to the Len>dbCount heuristic on a
+		// later pass; replaced vectors are healed by the full syncs that
+		// own replacements (force passes and
 		// PublishChunkEmbeddingsBatchContext), never by this ID-only scan.
-		if metadata, ok := s.vector().(VectorIndexMetadata); ok && metadata.ManifestGeneration() == "" && s.vector().Len() == dbCount {
-			if err := s.establishVectorGeneration(ctx); err != nil {
+		if metadata, ok := s.vector().(VectorIndexMetadata); ok && metadata.ManifestGeneration() == "" && s.vector().Len() == dbCount && !s.vectorValuesStale {
+			if err := s.establishVectorGeneration(ctx, epoch); err != nil {
 				return 0, err
 			}
 		}
@@ -357,9 +376,10 @@ func (s *Store) SyncVectorIndexIncrementalContext(ctx context.Context) (int, err
 
 	// Every missing id is now in the graph. Re-establish provenance only
 	// when the graph size matches the DB embedded set exactly (no ghost
-	// surplus); otherwise leave it unproven for recovery to rebuild.
-	if metadata, ok := s.vector().(VectorIndexMetadata); ok && metadata.ManifestGeneration() == "" && s.vector().Len() == dbCount {
-		if err := s.establishVectorGeneration(ctx); err != nil {
+	// surplus) and no in-graph vector was replaced underneath it;
+	// otherwise leave it unproven for a full sync or recovery to rebuild.
+	if metadata, ok := s.vector().(VectorIndexMetadata); ok && metadata.ManifestGeneration() == "" && s.vector().Len() == dbCount && !s.vectorValuesStale {
+		if err := s.establishVectorGeneration(ctx, epoch); err != nil {
 			return added, err
 		}
 	}
