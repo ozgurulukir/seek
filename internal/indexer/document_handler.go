@@ -39,6 +39,9 @@ func (idx *Indexer) syncDocuments(run *syncRun, col *store.Collection) error {
 	var indexed, skipped, failed, unsupported int
 	failed += len(scanIssues)
 	for _, f := range files {
+		if err := run.ctx.Err(); err != nil {
+			return err
+		}
 		switch status := idx.syncDocumentFile(run, col, f, ext); status {
 		case docStatusSkipped:
 			skipped++
@@ -75,7 +78,7 @@ const (
 func (idx *Indexer) syncDocumentFile(run *syncRun, col *store.Collection, f source.DocumentFile, ext extractor.Extractor) docSyncStatus {
 	_, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 	if err != nil {
-		run.recordFailure(f.Path, "persistence", err)
+		run.failFile(f.Path, "persistence", "skip check", err)
 		return docStatusFailed
 	}
 	if unchanged {

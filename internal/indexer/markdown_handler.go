@@ -37,7 +37,9 @@ func (idx *Indexer) syncMarkdown(run *syncRun, col *store.Collection) error {
 		}
 		_, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 		if err != nil {
-			return fmt.Errorf("markdown skip check %s: %w", f.Path, err)
+			run.failFile(f.Path, "persistence", "skip check", err)
+			failed++
+			continue
 		}
 		if unchanged {
 			skipped++
