@@ -12,6 +12,14 @@ All notable changes to `seek` are documented here. This follows
   each format pays one fetch per changed file; a missing row still means
   a new file and a load failure still aborts the file with its
   persistence error.
+- **refactor(indexer): thread per-operation state through a syncRun**: the
+  eight format handlers used to read context, logger, and writer from the
+  shared Indexer instance, which the dispatcher re-armed on every sync
+  (WithLogger from the caller, WithContext at the sync entry, and a
+  WithIndexWriter + WithContext re-injection inside the dispatch bind).
+  The per-operation values now travel on a syncRun carried by HandlerDeps,
+  built once at the sync entry, so a handler only ever sees its own
+  pass's state.
 - **fix(extractor,semantic,cmd): bound remote decodes and pin the WARN log
   prefix**: two remote responses were still decoded without a size limit —
   the semantic client's successful `/tag` response and the xberg client's

@@ -10,8 +10,8 @@ import (
 )
 
 // syncCode owns source-code scanning and the code-specific fast-field policy.
-func (idx *Indexer) syncCode(col *store.Collection) error {
-	files, skippedPaths, err := source.ScanCodeWithWarningsContext(idx.ctx(), col.Path, col.Pattern)
+func (idx *Indexer) syncCode(run *syncRun, col *store.Collection) error {
+	files, skippedPaths, err := source.ScanCodeWithWarningsContext(run.ctx, col.Path, col.Pattern)
 	if err != nil {
 		return err
 	}
@@ -30,10 +30,10 @@ func (idx *Indexer) syncCode(col *store.Collection) error {
 	var indexed, skipped, failed int
 	failed += len(skippedPaths)
 	for _, file := range files {
-		if err := idx.ctx().Err(); err != nil {
+		if err := run.ctx.Err(); err != nil {
 			return err
 		}
-		isSkipped, err := idx.indexCodeFile(col, file)
+		isSkipped, err := idx.indexCodeFile(run, col, file)
 		if err != nil {
 			idx.warnf("  WARN: %v\n", err)
 			idx.recordFailure(file.Path, "persistence", err)
@@ -48,15 +48,15 @@ func (idx *Indexer) syncCode(col *store.Collection) error {
 	}
 
 	idx.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
-	idx.log.Printf("Code: %d indexed, %d unchanged", indexed, skipped)
+	run.log.Printf("Code: %d indexed, %d unchanged", indexed, skipped)
 	if failed > 0 {
-		idx.log.Printf(", %d failed", failed)
+		run.log.Printf(", %d failed", failed)
 	}
-	idx.log.Printf("\n")
+	run.log.Printf("\n")
 	return nil
 }
 
-func (idx *Indexer) indexCodeFile(col *store.Collection, file source.CodeFileInfo) (bool, error) {
+func (idx *Indexer) indexCodeFile(run *syncRun, col *store.Collection, file source.CodeFileInfo) (bool, error) {
 	_, unchanged, err := idx.skipUnchanged(col, file.Path, file.ContentHash, file.Mtime)
 	if err != nil {
 		return false, fmt.Errorf("skip check %s: %w", file.Path, err)
@@ -74,7 +74,7 @@ func (idx *Indexer) indexCodeFile(col *store.Collection, file source.CodeFileInf
 		"rel_path": file.RelativePath,
 		"repo":     col.Name,
 	}
-	_, err = idx.writer.UpsertAndReplaceIndex(idx.ctx(), store.DocumentIndex{
+	_, err = run.writer.UpsertAndReplaceIndex(run.ctx, store.DocumentIndex{
 		CollectionID: col.ID,
 		Path:         file.Path,
 		Title:        file.Title,
@@ -83,7 +83,7 @@ func (idx *Indexer) indexCodeFile(col *store.Collection, file source.CodeFileInf
 		LineCount:    file.LineCount,
 		FTSContent:   file.Content,
 		Chunks:       codeChunks,
-		FastFields:   idx.enricher.Enrich(idx.ctx(), col.Type, file.Path, native, codeChunks),
+		FastFields:   idx.enricher.Enrich(run.ctx, col.Type, file.Path, native, codeChunks),
 	})
 	if err != nil {
 		return false, fmt.Errorf("index %s: %w", file.Path, err)

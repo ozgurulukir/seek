@@ -10,8 +10,8 @@ import (
 	"github.com/ozgurulukir/seek/internal/store"
 )
 
-func (idx *Indexer) syncImage(col *store.Collection) error {
-	files, scanIssues, err := source.ScanImagesContext(idx.ctx(), col.Path)
+func (idx *Indexer) syncImage(run *syncRun, col *store.Collection) error {
+	files, scanIssues, err := source.ScanImagesContext(run.ctx, col.Path)
 	if err != nil {
 		return err
 	}
@@ -34,7 +34,7 @@ func (idx *Indexer) syncImage(col *store.Collection) error {
 	var indexed, skipped, failed int
 	failed += len(scanIssues)
 	for _, f := range files {
-		if err := idx.ctx().Err(); err != nil {
+		if err := run.ctx.Err(); err != nil {
 			return err
 		}
 		_, unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
@@ -47,7 +47,7 @@ func (idx *Indexer) syncImage(col *store.Collection) error {
 		}
 
 		chunks := []store.IndexChunk{{Seq: 0, Content: f.Name, ChunkType: store.ChunkTypeImage, ImagePath: f.Path}}
-		_, err = idx.writer.UpsertAndReplaceIndex(idx.ctx(), store.DocumentIndex{
+		_, err = run.writer.UpsertAndReplaceIndex(run.ctx, store.DocumentIndex{
 			CollectionID: col.ID,
 			Path:         f.Path,
 			Title:        f.Name,
@@ -55,7 +55,7 @@ func (idx *Indexer) syncImage(col *store.Collection) error {
 			Mtime:        f.Mtime,
 			FTSContent:   f.Name,
 			Chunks:       chunks,
-			FastFields:   idx.enricher.Enrich(idx.ctx(), col.Type, f.Name, nil, chunks),
+			FastFields:   idx.enricher.Enrich(run.ctx, col.Type, f.Name, nil, chunks),
 		})
 		if err != nil {
 			idx.warnf("  WARN: index %s: %v\n", f.Path, err)
@@ -67,16 +67,16 @@ func (idx *Indexer) syncImage(col *store.Collection) error {
 	}
 
 	idx.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
-	idx.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)
+	run.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)
 	if failed > 0 {
-		idx.log.Printf(", %d failed", failed)
+		run.log.Printf(", %d failed", failed)
 	}
-	idx.log.Printf("\n")
+	run.log.Printf("\n")
 	return nil
 }
 
-func (idx *Indexer) syncPdf(col *store.Collection) error {
-	files, scanIssues, err := source.ScanPdfsContext(idx.ctx(), col.Path)
+func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
+	files, scanIssues, err := source.ScanPdfsContext(run.ctx, col.Path)
 	if err != nil {
 		return err
 	}
@@ -104,7 +104,7 @@ func (idx *Indexer) syncPdf(col *store.Collection) error {
 	var indexed, skipped, failed int
 	failed += len(scanIssues)
 	for _, f := range files {
-		if err := idx.ctx().Err(); err != nil {
+		if err := run.ctx.Err(); err != nil {
 			return err
 		}
 		_, unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
@@ -116,7 +116,7 @@ func (idx *Indexer) syncPdf(col *store.Collection) error {
 			continue
 		}
 
-		res, err := ext.Extract(idx.ctx(), f.Path)
+		res, err := ext.Extract(run.ctx, f.Path)
 		if err != nil {
 			idx.warnf("  WARN: extract %s: %v\n", f.Path, err)
 			idx.recordFailure(f.Path, "extraction", err)
@@ -155,8 +155,8 @@ func (idx *Indexer) syncPdf(col *store.Collection) error {
 			pageText.WriteString(res.Content)
 		}
 
-		fastFields := idx.enricher.Enrich(idx.ctx(), col.Type, f.Name, nil, indexChunks)
-		docID, err := idx.writer.UpsertAndReplaceIndex(idx.ctx(), store.DocumentIndex{
+		fastFields := idx.enricher.Enrich(run.ctx, col.Type, f.Name, nil, indexChunks)
+		docID, err := run.writer.UpsertAndReplaceIndex(run.ctx, store.DocumentIndex{
 			CollectionID: col.ID,
 			Path:         f.Path,
 			Title:        f.Name,
@@ -173,23 +173,23 @@ func (idx *Indexer) syncPdf(col *store.Collection) error {
 			failed++
 			continue
 		}
-		if err := idx.recordSemanticSyncState(idx.ctx(), col.Type, docID, fastFields, indexChunks); err != nil {
+		if err := idx.recordSemanticSyncState(run.ctx, col.Type, docID, fastFields, indexChunks); err != nil {
 			idx.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
 		}
 
 		indexed++
 		if pageCount > 0 {
-			idx.log.Printf("  Indexed %s (%d pages)\n", f.Name, pageCount)
+			run.log.Printf("  Indexed %s (%d pages)\n", f.Name, pageCount)
 		} else {
-			idx.log.Printf("  Indexed %s\n", f.Name)
+			run.log.Printf("  Indexed %s\n", f.Name)
 		}
 	}
 
 	idx.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
-	idx.log.Printf("PDFs: %d indexed, %d unchanged", indexed, skipped)
+	run.log.Printf("PDFs: %d indexed, %d unchanged", indexed, skipped)
 	if failed > 0 {
-		idx.log.Printf(", %d failed", failed)
+		run.log.Printf(", %d failed", failed)
 	}
-	idx.log.Printf("\n")
+	run.log.Printf("\n")
 	return nil
 }

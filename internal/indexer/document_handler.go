@@ -12,8 +12,8 @@ import (
 
 // syncDocuments owns the rich-document handler: scan, extractor capability
 // checks, and the shared transactional writer remain behind this format seam.
-func (idx *Indexer) syncDocuments(col *store.Collection) error {
-	files, scanIssues, err := source.ScanDocumentsContext(idx.ctx(), col.Path)
+func (idx *Indexer) syncDocuments(run *syncRun, col *store.Collection) error {
+	files, scanIssues, err := source.ScanDocumentsContext(run.ctx, col.Path)
 	if err != nil {
 		return err
 	}
@@ -39,7 +39,7 @@ func (idx *Indexer) syncDocuments(col *store.Collection) error {
 	var indexed, skipped, failed, unsupported int
 	failed += len(scanIssues)
 	for _, f := range files {
-		switch status := idx.syncDocumentFile(col, f, ext); status {
+		switch status := idx.syncDocumentFile(run, col, f, ext); status {
 		case docStatusSkipped:
 			skipped++
 		case docStatusUnsupported:
@@ -52,14 +52,14 @@ func (idx *Indexer) syncDocuments(col *store.Collection) error {
 	}
 
 	idx.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Unsupported: unsupported, Failed: failed})
-	idx.log.Printf("Documents: %d indexed, %d unchanged", indexed, skipped)
+	run.log.Printf("Documents: %d indexed, %d unchanged", indexed, skipped)
 	if unsupported > 0 {
-		idx.log.Printf(", %d unsupported", unsupported)
+		run.log.Printf(", %d unsupported", unsupported)
 	}
 	if failed > 0 {
-		idx.log.Printf(", %d failed", failed)
+		run.log.Printf(", %d failed", failed)
 	}
-	idx.log.Printf("\n")
+	run.log.Printf("\n")
 	return nil
 }
 
@@ -72,7 +72,7 @@ const (
 	docStatusFailed
 )
 
-func (idx *Indexer) syncDocumentFile(col *store.Collection, f source.DocumentFile, ext extractor.Extractor) docSyncStatus {
+func (idx *Indexer) syncDocumentFile(run *syncRun, col *store.Collection, f source.DocumentFile, ext extractor.Extractor) docSyncStatus {
 	_, unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
 	if err != nil {
 		idx.recordFailure(f.Path, "persistence", err)
@@ -86,7 +86,7 @@ func (idx *Indexer) syncDocumentFile(col *store.Collection, f source.DocumentFil
 		return docStatusUnsupported
 	}
 
-	res, err := ext.Extract(idx.ctx(), f.Path)
+	res, err := ext.Extract(run.ctx, f.Path)
 	if err != nil {
 		idx.warnf("  WARN: extract %s: %v\n", f.Path, err)
 		idx.recordFailure(f.Path, "extraction", err)
@@ -96,8 +96,8 @@ func (idx *Indexer) syncDocumentFile(col *store.Collection, f source.DocumentFil
 	lineCount := strings.Count(res.Content, "\n") + 1
 	maxSize, overlap := idx.chunkSize()
 	docChunks := toIndexChunks(chunk.ChunkMarkdown(res.Content, maxSize, overlap), true)
-	fastFields := idx.enricher.Enrich(idx.ctx(), col.Type, f.Path, nil, docChunks)
-	docID, err := idx.writer.UpsertAndReplaceIndex(idx.ctx(), store.DocumentIndex{
+	fastFields := idx.enricher.Enrich(run.ctx, col.Type, f.Path, nil, docChunks)
+	docID, err := run.writer.UpsertAndReplaceIndex(run.ctx, store.DocumentIndex{
 		CollectionID: col.ID,
 		Path:         f.Path,
 		Title:        res.Title,
@@ -113,7 +113,7 @@ func (idx *Indexer) syncDocumentFile(col *store.Collection, f source.DocumentFil
 		idx.recordFailure(f.Path, "persistence", err)
 		return docStatusFailed
 	}
-	if err := idx.recordSemanticSyncState(idx.ctx(), col.Type, docID, fastFields, docChunks); err != nil {
+	if err := idx.recordSemanticSyncState(run.ctx, col.Type, docID, fastFields, docChunks); err != nil {
 		idx.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
 	}
 	return docStatusIndexed
