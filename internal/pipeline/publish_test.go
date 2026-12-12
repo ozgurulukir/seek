@@ -314,7 +314,7 @@ func TestEmbedPending_ForceDeferredFailureJoinsPublishError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "provider down") || !strings.Contains(err.Error(), "vector index sync") {
 		t.Fatalf("forced pass = %v, want the provider failure and the publish failure joined", err)
 	}
-	if !strings.Contains(log.buf.String(), "publishing the 25 chunk(s) saved before the failure") {
+	if !strings.Contains(log.buf.String(), fmt.Sprintf("publishing the %d chunk(s) saved before the failure", batch)) {
 		t.Fatalf("log does not report the deferred publish: %q", log.buf.String())
 	}
 }
