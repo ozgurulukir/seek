@@ -12,8 +12,9 @@ All notable changes to `seek` are documented here. This follows
   for the whole reindex, so a large corpus peaked at roughly the database
   size in RSS. The snapshot now streams to a private temporary file next to
   the database (removed on success via discard, consumed by a restore,
-  swept on the next open after a crash), bounding backup memory to one
-  scan page; restore replays the snapshot inside the same single
+  swept on the next open after a crash — owner-only from creation and
+  skipped while its owning process is alive), bounding backup memory to
+  one scan page; restore replays the snapshot inside the same single
   transaction as before.
 - **fix(pipeline): stream the async batch pass in bounded segments**: the
   batch embed pass fetched the entire pending set into memory (decoded

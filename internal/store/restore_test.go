@@ -5,6 +5,8 @@ import (
 	"encoding/gob"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -311,5 +313,186 @@ func TestRestoreEmbeddingSpaceCompatibleIndexFallback(t *testing.T) {
 	stored, err := s.GetEmbeddingProfile(ctx)
 	if err != nil || stored == nil || stored.Fingerprint != oldProfile.ComputeFingerprint() {
 		t.Errorf("profile after fallback restore = %v (err %v), want model-a/5", stored, err)
+	}
+}
+
+// TestBackupSpoolIsPrivateAndPidTagged pins the spool file hygiene: the
+// snapshot holds the whole corpus, so it must be owner-only (0600) from
+// creation — CreateTemp alone honors the umask — and its name must carry
+// this process's pid so a concurrent Open can tell a live backup from a
+// crash leftover.
+func TestBackupSpoolIsPrivateAndPidTagged(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if err := s.ClaimEmbeddingProfile(ctx, testProfile("model-a", 3)); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	insertVecDoc(t, s, "doc", [][]float32{{0.1, 0.2, 0.3}})
+	backup, err := s.BackupEmbeddingSpace(ctx)
+	if err != nil {
+		t.Fatalf("BackupEmbeddingSpace: %v", err)
+	}
+	defer backup.Discard()
+	if !strings.Contains(backup.spoolPath, spoolSuffix+strconv.Itoa(os.Getpid())+"-") {
+		t.Fatalf("spool path %q does not carry this pid", backup.spoolPath)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(backup.spoolPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0600 {
+			t.Fatalf("spool perm = %04o, want 0600", got)
+		}
+	}
+}
+
+// TestOpenSweepKeepsLiveSpoolAndRemovesDead pins the concurrent-Open
+// contract: a second Open of the same database must not delete the first
+// store's live backup spool (in-process registry), and a spool whose
+// embedded pid is dead is still swept. A same-prefix directory is never
+// removed.
+func TestOpenSweepKeepsLiveSpoolAndRemovesDead(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "sweep.db")
+	s1, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open1: %v", err)
+	}
+	defer s1.Close()
+	ctx := context.Background()
+	if err := s1.ClaimEmbeddingProfile(ctx, testProfile("model-a", 3)); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	insertVecDoc(t, s1, "doc", [][]float32{{0.1, 0.2, 0.3}})
+	backup, err := s1.BackupEmbeddingSpace(ctx)
+	if err != nil {
+		t.Fatalf("BackupEmbeddingSpace: %v", err)
+	}
+	defer backup.Discard()
+
+	dead := dbPath + spoolSuffix + "999999999-dead"
+	if err := os.WriteFile(dead, []byte("junk"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dirSpool := dbPath + spoolSuffix + "999999999-dir"
+	if err := os.Mkdir(dirSpool, 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dirSpool)
+
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open2: %v", err)
+	}
+	defer s2.Close()
+	if _, err := os.Stat(backup.spoolPath); err != nil {
+		t.Fatalf("concurrent Open deleted the live spool: %v", err)
+	}
+	if _, err := os.Stat(dead); !os.IsNotExist(err) {
+		t.Fatalf("dead-pid spool survived the sweep: %v", err)
+	}
+	if _, err := os.Stat(dirSpool); err != nil {
+		t.Fatalf("sweep removed a same-prefix directory: %v", err)
+	}
+	// The live backup still restores cleanly after the concurrent open.
+	if err := s1.RestoreEmbeddingSpace(ctx, backup); err != nil {
+		t.Fatalf("restore after concurrent Open: %v", err)
+	}
+}
+
+// TestRestoreMissingSpoolErrorsWithoutClearing pins the missing-spool
+// path: a spool deleted between backup and restore must error before
+// any row is touched, not replay as an empty snapshot and clear the
+// corpus.
+func TestRestoreMissingSpoolErrorsWithoutClearing(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if err := s.ClaimEmbeddingProfile(ctx, testProfile("model-a", 3)); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	insertVecDoc(t, s, "doc", [][]float32{{0.1, 0.2, 0.3}})
+	backup, err := s.BackupEmbeddingSpace(ctx)
+	if err != nil {
+		t.Fatalf("BackupEmbeddingSpace: %v", err)
+	}
+	if err := os.Remove(backup.spoolPath); err != nil {
+		t.Fatal(err)
+	}
+	defaultSpoolRegistry.deregister(backup.spoolPath)
+	if err := s.RestoreEmbeddingSpace(ctx, backup); err == nil {
+		t.Fatal("restore with a missing spool must error")
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM documents`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("documents after missing-spool restore = %d, want the corpus untouched", count)
+	}
+}
+
+// TestRestoreTruncatedSpoolRollsBack pins the partial-spool path: a
+// truncated gob stream (crash mid-write is prevented by the backup
+// failing first, but external truncation must still roll back) errors
+// and leaves the store unchanged.
+func TestRestoreTruncatedSpoolRollsBack(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if err := s.ClaimEmbeddingProfile(ctx, testProfile("model-a", 3)); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	insertVecDoc(t, s, "doc", [][]float32{{0.1, 0.2, 0.3}})
+	backup, err := s.BackupEmbeddingSpace(ctx)
+	if err != nil {
+		t.Fatalf("BackupEmbeddingSpace: %v", err)
+	}
+	info, err := os.Stat(backup.spoolPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(backup.spoolPath, info.Size()/2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE chunks SET content = 'mutated'`); err != nil {
+		t.Fatalf("mutate: %v", err)
+	}
+	if err := s.RestoreEmbeddingSpace(ctx, backup); err == nil {
+		t.Fatal("restore of a truncated spool must error")
+	}
+	var content string
+	if err := s.db.QueryRowContext(ctx, `SELECT content FROM chunks LIMIT 1`).Scan(&content); err != nil {
+		t.Fatal(err)
+	}
+	if content != "mutated" {
+		t.Fatalf("chunk content = %q, want the post-backup mutation (restore rolled back)", content)
+	}
+}
+
+// TestCloseRemovesUnconsumedSpool pins the leak path: a backup that was
+// neither restored nor discarded (caller bug or early return) must not
+// leave its spool behind when the store closes.
+func TestCloseRemovesUnconsumedSpool(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "close.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	ctx := context.Background()
+	if err := s.ClaimEmbeddingProfile(ctx, testProfile("model-a", 3)); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	insertVecDoc(t, s, "doc", [][]float32{{0.1, 0.2, 0.3}})
+	backup, err := s.BackupEmbeddingSpace(ctx)
+	if err != nil {
+		t.Fatalf("BackupEmbeddingSpace: %v", err)
+	}
+	spool := backup.spoolPath
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(spool); !os.IsNotExist(err) {
+		t.Fatalf("unconsumed spool survived Close: %v", err)
 	}
 }

@@ -27,7 +27,7 @@ import (
 )
 
 // spoolSuffix separates the embedding-backup spool files from the database
-// they belong to ("<db>.embedbak-<random>").
+// they belong to ("<db>.embedbak-<pid>-<random>"; see spool_file.go).
 const spoolSuffix = ".embedbak-"
 
 // spoolRecord kinds, in replay order: every document record precedes every
@@ -124,6 +124,7 @@ func (s *Store) BackupEmbeddingSpace(ctx context.Context) (*EmbeddingSpaceBackup
 		return nil, err
 	}
 	fail := func(err error) (*EmbeddingSpaceBackup, error) {
+		defaultSpoolRegistry.deregister(spoolPath)
 		os.Remove(spoolPath)
 		return nil, fmt.Errorf("write embedding space backup: %w", err)
 	}
@@ -225,6 +226,9 @@ func (s *Store) BackupEmbeddingSpace(ctx context.Context) (*EmbeddingSpaceBackup
 	if fieldRows != nil {
 		defer fieldRows.Close()
 		for fieldRows.Next() {
+			if err := ctx.Err(); err != nil {
+				return fail(scanErr("read fast field snapshot", err))
+			}
 			var field fastFieldBackup
 			if err := fieldRows.Scan(&field.DocID, &field.FieldName, &field.FieldValue); err != nil {
 				return fail(scanErr("scan fast field snapshot", err))
@@ -249,14 +253,28 @@ func (s *Store) BackupEmbeddingSpace(ctx context.Context) (*EmbeddingSpaceBackup
 
 // createSpool makes the spool file next to the database: same filesystem, so
 // the file inherits the DB's private-data location and the Open sweep finds
-// leftovers after a crash.
+// leftovers after a crash. The name embeds this process's pid so a
+// concurrent Open can tell a live backup from a crash leftover, and the
+// file is tightened to the private mode immediately: CreateTemp honors
+// the umask (0644 at umask 022), which would leave the corpus copy
+// world-readable until the later rewrite.
 func (s *Store) createSpool() (string, error) {
-	f, err := os.CreateTemp(filepath.Dir(s.dbPath), filepath.Base(s.dbPath)+spoolSuffix+"*")
+	f, err := os.CreateTemp(filepath.Dir(s.dbPath), spoolFileName(s.dbPath))
 	if err != nil {
 		return "", fmt.Errorf("create embedding backup spool: %w", err)
 	}
 	name := f.Name()
+	if err := f.Chmod(config.DefaultPrivateFilePerms); err != nil {
+		f.Close()
+		os.Remove(name)
+		return "", fmt.Errorf("tighten embedding backup spool permissions: %w", err)
+	}
 	f.Close()
+	if s.ownedSpools == nil {
+		s.ownedSpools = newSpoolRegistry()
+	}
+	s.ownedSpools.register(name)
+	defaultSpoolRegistry.register(name)
 	return name, nil
 }
 
@@ -273,6 +291,7 @@ func (b *EmbeddingSpaceBackup) consume() {
 	}
 	b.consumed = true
 	if b.spoolPath != "" {
+		defaultSpoolRegistry.deregister(b.spoolPath)
 		os.Remove(b.spoolPath)
 		b.spoolPath = ""
 	}
@@ -304,6 +323,14 @@ func (s *Store) RestoreEmbeddingSpace(ctx context.Context, backup *EmbeddingSpac
 		return errors.New("embedding space backup already consumed (restored or discarded)")
 	}
 	defer backup.consume()
+	// A missing spool post-backup (external cleanup, a racing sweep in an
+	// older build) must fail before any row is touched: replaying zero
+	// records would silently clear the corpus.
+	if backup.spoolPath != "" {
+		if _, err := os.Stat(backup.spoolPath); err != nil {
+			return fmt.Errorf("open embedding space backup: %w", err)
+		}
+	}
 	// The restore rewrites chunks wholesale (bypassing purge/Persist); the
 	// post-commit full sync re-establishes provenance, and if it fails the
 	// graph must not keep certifying the pre-restore DB state.
@@ -412,7 +439,7 @@ func (s *Store) replayEmbeddingSpool(ctx context.Context, tx *sql.Tx, backup *Em
 	dec := gob.NewDecoder(bufio.NewReader(f))
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return fmt.Errorf("replay embedding space backup: %w", err)
 		}
 		var rec spoolRecord
 		if err := dec.Decode(&rec); err != nil {
@@ -472,8 +499,13 @@ func (s *Store) replayEmbeddingSpool(ctx context.Context, tx *sql.Tx, backup *Em
 }
 
 // sweepEmbeddingSpools removes leftover embedding-backup spool files next to
-// the database — dead weight from a crashed reindex, never resurrected.
-func sweepEmbeddingSpools(dbPath string) {
+// the database — dead weight from a crashed reindex, never resurrected. A
+// spool owned by a live process (this process's registry, or a pid that
+// still exists) is a concurrent backup in flight and is left alone;
+// symlinks are removed as links, never followed, and directories are
+// never touched. Best effort throughout: a sweep failure must not break
+// Open.
+func sweepEmbeddingSpools(dbPath string, live *spoolRegistry) {
 	dir := filepath.Dir(dbPath)
 	prefix := filepath.Base(dbPath) + spoolSuffix
 	entries, err := os.ReadDir(dir)
@@ -481,9 +513,19 @@ func sweepEmbeddingSpools(dbPath string) {
 		return
 	}
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasPrefix(e.Name(), prefix) {
-			os.Remove(filepath.Join(dir, e.Name()))
+		name := e.Name()
+		if !strings.HasPrefix(name, prefix) || e.IsDir() {
+			continue
 		}
+		full := filepath.Join(dir, name)
+		if live.isOwned(full) || spoolOwnerAlive(name) {
+			continue
+		}
+		info, err := os.Lstat(full)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		os.Remove(full)
 	}
 }
 
