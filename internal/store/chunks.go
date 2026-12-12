@@ -372,9 +372,9 @@ func (s *Store) GetChunksWithoutEmbeddingForCollectionContext(ctx context.Contex
 }
 
 // pendingChunkScope selects the scope of the pending-chunk count and
-// page-fetch queries. Priority mirrors fetchPendingChunks: a non-zero
-// CollectionID wins over a non-empty Type; both zero/empty means every
-// collection.
+// page-fetch queries. Priority mirrors the pipeline's pending scope: a
+// non-zero CollectionID wins over a non-empty Type; both zero/empty means
+// every collection.
 type pendingChunkScope struct {
 	collectionID int64
 	typ          CollectionType

@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -13,12 +14,24 @@ import (
 
 // scriptedBatchEmbedder hands every text the current vec back, recording the
 // texts it saw so batch-mode tests can assert what crossed the provider.
+// calls records each segment's size; failOnCall (1-based, 0 = never) makes
+// that segment fail.
 type scriptedBatchEmbedder struct {
-	vec   []float32
-	texts []string
+	vec        []float32
+	texts      []string
+	calls      []int
+	failOnCall int
+	err        error
 }
 
 func (b *scriptedBatchEmbedder) BatchEmbedAsyncContext(ctx context.Context, texts []string, onProgress func(string, time.Duration), warn embed.WarnLogger) ([][]float32, error) {
+	b.calls = append(b.calls, len(texts))
+	if b.failOnCall > 0 && len(b.calls) == b.failOnCall {
+		if b.err != nil {
+			return nil, b.err
+		}
+		return nil, errBatchScripted
+	}
 	b.texts = append(b.texts, texts...)
 	out := make([][]float32, len(texts))
 	for i := range out {
@@ -26,6 +39,12 @@ func (b *scriptedBatchEmbedder) BatchEmbedAsyncContext(ctx context.Context, text
 	}
 	return out, nil
 }
+
+var errBatchScripted = &scriptedBatchError{}
+
+type scriptedBatchError struct{}
+
+func (e *scriptedBatchError) Error() string { return "scripted batch failure" }
 
 // batchTestPipeline wires a real store with a real vector index and a fake
 // async-batch provider, the full composition the batch embed pass needs to
@@ -188,5 +207,157 @@ func TestEmbedPending_ForceRealtimeDefersThenRebuilds(t *testing.T) {
 	}
 	if len(hits) != 1 || hits[0].Score < 0.99 {
 		t.Fatalf("search = %v, want the embedded chunk at ~1.0 after the pass-final rebuild", hits)
+	}
+}
+
+// addPendingTexts inserts n pending text chunks with distinct contents
+// ("chunk-<i>") into the seeded notes collection.
+func addPendingTexts(t *testing.T, db *store.Store, n int) {
+	t.Helper()
+	col, err := db.GetCollectionByName("notes")
+	if err != nil {
+		t.Fatalf("get collection: %v", err)
+	}
+	for i := 0; i < n; i++ {
+		docID, err := db.UpsertDocument(col.ID, fmt.Sprintf("seg%d.md", i), "Note", fmt.Sprintf("seg-h%d", i), 1.0, 1)
+		if err != nil {
+			t.Fatalf("upsert doc %d: %v", i, err)
+		}
+		if err := db.InsertChunk(docID, 0, fmt.Sprintf("chunk-%d", i), nil); err != nil {
+			t.Fatalf("insert chunk %d: %v", i, err)
+		}
+	}
+}
+
+// TestBatchPassSegmentsPendingSet pins #266: the async batch pass streams
+// keyset pages and flushes bounded segments instead of materializing the
+// whole pending set for one provider job. With pageSize=2 and
+// segmentSize=3 over 10 pending chunks (1 seeded + 9 added), the provider
+// must see segments of 3+3+3+1, in order, and nothing stays pending.
+func TestBatchPassSegmentsPendingSet(t *testing.T) {
+	db := newPipelineStore(t)
+	addPendingTexts(t, db, 9)
+	batch := &scriptedBatchEmbedder{vec: []float32{1, 0}}
+	p, _ := batchTestPipeline(t, db, batch)
+	p.pageSize = 2
+	p.batchSegmentSize = 3
+
+	var log captureLogger
+	if err := p.embedPendingContext(context.Background(), Options{Batch: true, VectorIndex: true}, &log); err != nil {
+		t.Fatalf("batch pass: %v", err)
+	}
+	wantCalls := []int{3, 3, 3, 1}
+	if len(batch.calls) != len(wantCalls) {
+		t.Fatalf("provider calls = %v, want segments %v", batch.calls, wantCalls)
+	}
+	for i, want := range wantCalls {
+		if batch.calls[i] != want {
+			t.Errorf("segment %d size = %d, want %d", i, batch.calls[i], want)
+		}
+	}
+	if len(batch.texts) != 10 {
+		t.Fatalf("provider texts = %d, want 10", len(batch.texts))
+	}
+	if batch.texts[0] != "hello world content" {
+		t.Errorf("first text = %q, want the seeded chunk (id order preserved)", batch.texts[0])
+	}
+	remaining, err := db.GetChunksWithoutEmbeddingContext(context.Background(), false)
+	if err != nil {
+		t.Fatalf("fetch remaining: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Errorf("expected no pending chunks after segmented pass, got %d", len(remaining))
+	}
+}
+
+// TestBatchPassSegmentByteBound pins the byte side of the segment bound: a
+// tiny byte budget flushes a segment per chunk even under the count bound.
+func TestBatchPassSegmentByteBound(t *testing.T) {
+	db := newPipelineStore(t)
+	addPendingTexts(t, db, 2)
+	batch := &scriptedBatchEmbedder{vec: []float32{1, 0}}
+	p, _ := batchTestPipeline(t, db, batch)
+	p.batchSegmentBytes = 4 // every chunk's content is longer than 4 bytes
+
+	var log captureLogger
+	if err := p.embedPendingContext(context.Background(), Options{Batch: true, VectorIndex: true}, &log); err != nil {
+		t.Fatalf("batch pass: %v", err)
+	}
+	if len(batch.calls) != 3 {
+		t.Errorf("provider calls = %v, want one segment per chunk (3)", batch.calls)
+	}
+}
+
+// TestBatchPassSegmentFailurePublishesDeferredPrefix pins the failure
+// semantics of segmentation: when segment 2 of a deferred (force) pass
+// fails, segment 1 is persisted AND published to the graph, the error is
+// returned, and the remaining chunks stay pending for retry.
+func TestBatchPassSegmentFailurePublishesDeferredPrefix(t *testing.T) {
+	db := newPipelineStore(t)
+	addPendingTexts(t, db, 5) // 6 pending total
+	batch := &scriptedBatchEmbedder{vec: []float32{1, 0}, failOnCall: 2}
+	p, idx := batchTestPipeline(t, db, batch)
+	p.batchSegmentSize = 2 // segments: 2 + 2 + 2; second fails
+
+	var log captureLogger
+	err := p.embedPendingContext(context.Background(), Options{Batch: true, VectorIndex: true, Force: true}, &log)
+	if err == nil {
+		t.Fatal("pass must return the segment failure")
+	}
+	if !strings.Contains(err.Error(), "scripted batch failure") {
+		t.Errorf("error = %v, want the scripted segment failure", err)
+	}
+	remaining, err := db.GetChunksWithoutEmbeddingContext(context.Background(), false)
+	if err != nil {
+		t.Fatalf("fetch remaining: %v", err)
+	}
+	if len(remaining) != 4 {
+		t.Errorf("pending after failure = %d, want 4 (first segment saved)", len(remaining))
+	}
+	if idx.Len() != 2 {
+		t.Errorf("graph len = %d, want 2 (deferred prefix published despite failure)", idx.Len())
+	}
+}
+
+// TestBatchPassSkipsImagesAndPreservesSplit pins the multimodal-vs-text
+// accounting under streaming: image chunks never cross the provider, the
+// WARN still fires, and an images-only remainder completes without a
+// provider call.
+func TestBatchPassSkipsImagesAndPreservesSplit(t *testing.T) {
+	db := newPipelineStore(t)
+	col, err := db.GetCollectionByName("notes")
+	if err != nil {
+		t.Fatalf("get collection: %v", err)
+	}
+	docID, err := db.UpsertDocument(col.ID, "pic.md", "Pic", "pic-h", 1.0, 1)
+	if err != nil {
+		t.Fatalf("upsert doc: %v", err)
+	}
+	if err := db.InsertImageChunk(docID, 0, "an image", "/tmp/pic.png", nil); err != nil {
+		t.Fatalf("insert image chunk: %v", err)
+	}
+	batch := &scriptedBatchEmbedder{vec: []float32{1, 0}}
+	p, _ := batchTestPipeline(t, db, batch)
+
+	var log captureLogger
+	if err := p.embedPendingContext(context.Background(), Options{Batch: true, VectorIndex: true}, &log); err != nil {
+		t.Fatalf("batch pass: %v", err)
+	}
+	if len(batch.texts) != 1 || batch.texts[0] != "hello world content" {
+		t.Errorf("provider texts = %v, want only the text chunk", batch.texts)
+	}
+	if !strings.Contains(log.buf.String(), "1 image chunks skipped") {
+		t.Errorf("log = %q, want the image-skip WARN", log.buf.String())
+	}
+
+	// Second pass: only the image chunk remains pending. No provider call,
+	// no error.
+	callsBefore := len(batch.calls)
+	var log2 captureLogger
+	if err := p.embedPendingContext(context.Background(), Options{Batch: true, VectorIndex: true}, &log2); err != nil {
+		t.Fatalf("images-only batch pass: %v", err)
+	}
+	if len(batch.calls) != callsBefore {
+		t.Errorf("images-only pass called provider %d times, want 0", len(batch.calls)-callsBefore)
 	}
 }

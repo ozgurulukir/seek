@@ -141,6 +141,12 @@ type Pipeline struct {
 	// realtime/VL passes (batchPendingChunkPage by default; tests shrink it
 	// to force page boundaries).
 	pageSize int
+	// batchSegmentSize / batchSegmentBytes bound one async provider batch
+	// segment. The batch pass streams keyset pages and flushes a segment
+	// when either bound is reached, so peak memory is one segment — not the
+	// whole pending set. Tests shrink both to force segment boundaries.
+	batchSegmentSize  int
+	batchSegmentBytes int
 }
 
 // batchPendingChunkPage is the keyset page size for streaming pending chunks
@@ -148,11 +154,21 @@ type Pipeline struct {
 // convention.
 const batchPendingChunkPage = 500
 
+// Async-batch segment bounds. The count bound keeps one provider job's
+// result payload comfortably under the embed client's 256 MiB download cap
+// for realistic dimensions (2000 chunks × ≤4096 dims ≈ 100 MB of JSON); the
+// byte bound caps the upload payload for large-chunk configurations. A
+// single chunk larger than the byte bound still forms its own segment.
+const (
+	batchSegmentMaxChunks = 2000
+	batchSegmentMaxBytes  = 8 << 20 // 8 MiB of chunk text per segment
+)
+
 func New(cfg *config.AppConfig, db *store.Store, idx *indexer.Indexer, provider embed.Provider) *Pipeline {
 	// Normalize typed-nil capabilities and default RealtimeEmbeddings so mode
 	// selection sees a consistent capability contract regardless of how the
 	// bundle was constructed.
-	return &Pipeline{cfg: cfg, db: db, indexer: idx, provider: provider.NormalizeCapabilities(), pageSize: batchPendingChunkPage}
+	return &Pipeline{cfg: cfg, db: db, indexer: idx, provider: provider.NormalizeCapabilities(), pageSize: batchPendingChunkPage, batchSegmentSize: batchSegmentMaxChunks, batchSegmentBytes: batchSegmentMaxBytes}
 }
 
 // Sync indexes one collection and, unless disabled, embeds only the chunks
@@ -337,31 +353,41 @@ func (p *Pipeline) embedPendingContext(ctx context.Context, opts Options, log Lo
 	}
 
 	if mode == ModeBatch {
-		// The async provider batch uploads the whole pending set by design,
-		// so the full fetch stays. Multimodal models are rejected up front:
-		// the batch API is text-only.
+		// The async provider batch is text-only: multimodal models are
+		// rejected up front. The pending set is streamed in keyset pages
+		// and uploaded as bounded segments (streamBatchPendingChunks), so
+		// a fresh index over a large corpus no longer materializes every
+		// pending chunk — and every provider-side copy of it — in memory.
 		if cfg.Config.Embedding.IsMultimodal() {
 			return fmt.Errorf("async provider batch is text-only; multimodal models use the realtime request batch (remove --batch or set embedding.mode: realtime)")
 		}
-		textChunks, imageChunks, err := p.fetchPendingChunks(ctx, opts, log)
+		total, images, err := p.db.CountChunksWithoutEmbeddingContext(ctx, opts.CollectionID, store.CollectionType(opts.Type), opts.Force)
 		if err != nil {
-			return err
+			return fmt.Errorf("count pending chunks: %w", err)
 		}
-		if len(textChunks)+len(imageChunks) == 0 {
+		if total == 0 {
+			log.Printf("All chunks already have embeddings.")
 			return nil
 		}
-		if p.provider.Document == nil {
-			return fmt.Errorf("text embedding client unavailable — check embedding.api_key")
+		saved, streamErr := p.streamBatchPendingChunks(ctx, opts, log, total-images, images, sink)
+		// Publish semantics mirror the realtime path below: a deferred
+		// pass that saved earlier segments owes the graph a publish even
+		// when a later segment fails; an eager pass already published
+		// every saved segment as it went.
+		if streamErr != nil && !(sink.deferred && saved > 0) {
+			return streamErr
 		}
-		saved, err := p.embedBatchPending(ctx, textChunks, imageChunks, log, sink)
-		if err != nil {
-			return err
+		if streamErr != nil && ctx.Err() == nil {
+			log.Printf("\n  publishing the %d chunk(s) saved before the failure\n", saved)
 		}
-		// A deferred update persists vectors without touching the graph, and
-		// a later incremental sync never repairs IDs that are already in it —
-		// so the pass must publish here exactly like the realtime path:
-		// full rebuild under force, incremental top-up otherwise.
-		return p.publishSaved(ctx, opts, log, sink, saved)
+		publishErr := p.publishSaved(ctx, opts, log, sink, saved)
+		if streamErr != nil && publishErr != nil {
+			return errors.Join(streamErr, publishErr)
+		}
+		if publishErr != nil {
+			return publishErr
+		}
+		return streamErr
 	}
 
 	// Realtime/VL passes stream the pending set in keyset pages of
@@ -403,36 +429,80 @@ func (p *Pipeline) embedPendingContext(ctx context.Context, opts Options, log Lo
 	return streamErr
 }
 
-func (p *Pipeline) fetchPendingChunks(ctx context.Context, opts Options, log Logger) (textChunks, imageChunks []store.Chunk, err error) {
-	db := p.db
-	var chunks []store.Chunk
-	if opts.CollectionID != 0 {
-		chunks, err = db.GetChunksWithoutEmbeddingForCollectionContext(ctx, opts.CollectionID, opts.Force)
-	} else if opts.Type != "" {
-		chunks, err = db.GetChunksWithoutEmbeddingForCollectionTypeContext(ctx, store.CollectionType(opts.Type), opts.Force)
-	} else {
-		chunks, err = db.GetChunksWithoutEmbeddingContext(ctx, opts.Force)
+// streamBatchPendingChunks runs the async provider batch over the pending
+// set in bounded segments: keyset pages accumulate into a segment buffer,
+// and each segment is uploaded, embedded, and persisted before the next
+// begins. Peak memory is one segment (plus the provider client's per-job
+// copies), never the whole pending set — the previous full fetch held every
+// chunk's decoded content in heap before the first upload. Multimodal
+// models never reach here (rejected up front); image chunks are counted in
+// the upfront WARN and skipped, exactly as the old full-fetch split did.
+// textTotal/imageTotal come from the COUNT query that mirrors the fetch
+// predicate. The returned count is how many chunks the pass saved, so the
+// caller can still publish a deferred prefix when a later segment fails;
+// unsaved chunks stay pending and retry on the next pass.
+func (p *Pipeline) streamBatchPendingChunks(ctx context.Context, opts Options, log Logger, textTotal, imageTotal int, sink embeddingSink) (int, error) {
+	log.Printf("Found %d chunks needing embeddings (%d text, %d image)", textTotal+imageTotal, textTotal, imageTotal)
+	if p.provider.Document == nil {
+		return 0, fmt.Errorf("text embedding client unavailable — check embedding.api_key")
 	}
-	if err != nil {
-		return nil, nil, fmt.Errorf("fetch pending chunks: %w", err)
-	}
-	if len(chunks) == 0 {
-		log.Printf("All chunks already have embeddings.")
-		return nil, nil, nil
+	if imageTotal > 0 {
+		log.Printf("  WARN: %d image chunks skipped (model %q does not support multimodal)", imageTotal, p.cfg.Config.Embedding.Model)
+		log.Printf("  To embed images, set model to a multimodal model (e.g. qwen3-vl-embedding) or set embedding.multimodal: true")
 	}
 
-	for _, ch := range chunks {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+	saved := 0
+	var segment []store.Chunk
+	segmentBytes := 0
+	flush := func() error {
+		if len(segment) == 0 {
+			return nil
 		}
-		if ch.ChunkType == store.ChunkTypeImage {
-			imageChunks = append(imageChunks, ch)
-		} else {
-			textChunks = append(textChunks, ch)
+		updated, err := embedBatchContext(ctx, sink, p.provider.Batch, segment, chunkTexts(segment), log)
+		if err != nil {
+			return err
+		}
+		saved += updated
+		segment = nil
+		segmentBytes = 0
+		return nil
+	}
+
+	for afterID := int64(0); ; {
+		if err := ctx.Err(); err != nil {
+			return saved, err
+		}
+		page, err := p.db.GetChunksWithoutEmbeddingPageContext(ctx, opts.CollectionID, store.CollectionType(opts.Type), afterID, p.pageSize, opts.Force)
+		if err != nil {
+			return saved, fmt.Errorf("fetch pending chunk page: %w", err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		for _, ch := range page {
+			if ch.ChunkType == store.ChunkTypeImage {
+				continue
+			}
+			segment = append(segment, ch)
+			segmentBytes += len(ch.Content)
+			if len(segment) >= p.batchSegmentSize || segmentBytes >= p.batchSegmentBytes {
+				if err := flush(); err != nil {
+					return saved, err
+				}
+			}
+		}
+		afterID = page[len(page)-1].ID
+		if len(page) < p.pageSize {
+			break
 		}
 	}
-	log.Printf("Found %d chunks needing embeddings (%d text, %d image)", len(chunks), len(textChunks), len(imageChunks))
-	return textChunks, imageChunks, nil
+	if err := flush(); err != nil {
+		return saved, err
+	}
+	if textTotal > 0 {
+		log.Printf("Embedded %d/%d text chunks", saved, textTotal)
+	}
+	return saved, nil
 }
 
 // streamPendingChunks processes the realtime/VL pending set in keyset pages
@@ -530,30 +600,6 @@ func (p *Pipeline) streamPendingChunks(ctx context.Context, opts Options, log Lo
 		log.Printf("Embedded %d/%d text chunks", textUpdated, textTotal)
 	}
 	return textUpdated + imageUpdated, nil
-}
-
-// embedBatchPending runs the async provider batch over the whole pending set
-// (batch mode uploads everything by design, so it keeps the full fetch) and
-// persists the returned embeddings in one pass. Multimodal models never reach
-// here: the batch API is text-only and the multimodal rejection happens up
-// front in the pass entry. The returned count is how many chunks the pass
-// saved, so the caller knows whether the graph is owed a publish.
-func (p *Pipeline) embedBatchPending(ctx context.Context, textChunks, imageChunks []store.Chunk, log Logger, sink embeddingSink) (int, error) {
-	if len(imageChunks) > 0 {
-		log.Printf("  WARN: %d image chunks skipped (model %q does not support multimodal)", len(imageChunks), p.cfg.Config.Embedding.Model)
-		log.Printf("  To embed images, set model to a multimodal model (e.g. qwen3-vl-embedding) or set embedding.multimodal: true")
-	}
-	// Nothing to embed text-wise (only image chunks): skip the embed call
-	// entirely rather than round-trip an empty batch.
-	if len(textChunks) == 0 {
-		return 0, nil
-	}
-	updated, err := embedBatchContext(ctx, sink, p.provider.Batch, textChunks, chunkTexts(textChunks), log)
-	if err != nil {
-		return 0, err
-	}
-	log.Printf("Embedded %d/%d text chunks", updated, len(textChunks))
-	return updated, nil
 }
 
 func (p *Pipeline) syncVectorIndexIfNeeded(ctx context.Context, opts Options, log Logger) error {

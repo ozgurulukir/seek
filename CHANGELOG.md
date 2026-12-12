@@ -5,6 +5,17 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(pipeline): stream the async batch pass in bounded segments**: the
+  batch embed pass fetched the entire pending set into memory (decoded
+  content included) and uploaded it as one provider job, so a fresh index
+  over a large corpus pushed RSS into the multi-GB range — and past
+  ~100k chunks the single job's result could exceed the client's 256 MiB
+  download cap outright. The pass now streams keyset pages like the
+  realtime path and flushes a segment (≤2000 chunks, ≤8 MiB of text) per
+  provider job, bounding heap to one segment. Failure semantics mirror
+  realtime: a deferred pass publishes its saved prefix even when a later
+  segment fails, and unsaved chunks stay pending for retry. Text/image
+  split, pending accounting, and log lines are unchanged.
 - **fix(indexer): stop re-fetching the document during conversation sync**:
   the conversation path loaded the existing document for the hash-based
   skip check and then re-ran the same point SELECT before the delta parse.
