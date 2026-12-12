@@ -361,3 +361,64 @@ func TestBatchPassSkipsImagesAndPreservesSplit(t *testing.T) {
 		t.Errorf("images-only pass called provider %d times, want 0", len(batch.calls)-callsBefore)
 	}
 }
+
+// TestBatchPassExactSegmentMultiple pins the boundary where the pending
+// count is an exact multiple of the segment size: the final flush must not
+// emit an empty provider job, and nothing stays pending.
+func TestBatchPassExactSegmentMultiple(t *testing.T) {
+	db := newPipelineStore(t)
+	addPendingTexts(t, db, 5) // 6 pending total
+	batch := &scriptedBatchEmbedder{vec: []float32{1, 0}}
+	p, _ := batchTestPipeline(t, db, batch)
+	p.batchSegmentSize = 3 // segments: 3 + 3 exactly
+
+	var log captureLogger
+	if err := p.embedPendingContext(context.Background(), Options{Batch: true, VectorIndex: true}, &log); err != nil {
+		t.Fatalf("batch pass: %v", err)
+	}
+	if len(batch.calls) != 2 || batch.calls[0] != 3 || batch.calls[1] != 3 {
+		t.Errorf("provider calls = %v, want [3 3] with no trailing empty segment", batch.calls)
+	}
+	remaining, err := db.GetChunksWithoutEmbeddingContext(context.Background(), false)
+	if err != nil {
+		t.Fatalf("fetch remaining: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Errorf("expected no pending chunks after exact-multiple pass, got %d", len(remaining))
+	}
+}
+
+// TestBatchPassEagerSegmentFailureKeepsPrefixInGraph pins the eager
+// (non-force) failure path: segment 1 was published to the graph as it
+// completed, so a segment-2 failure returns the error with the prefix
+// already serving — no pass-final publish is owed.
+func TestBatchPassEagerSegmentFailureKeepsPrefixInGraph(t *testing.T) {
+	db := newPipelineStore(t)
+	addPendingTexts(t, db, 5) // 6 pending total
+	batch := &scriptedBatchEmbedder{vec: []float32{1, 0}, failOnCall: 2}
+	p, idx := batchTestPipeline(t, db, batch)
+	p.batchSegmentSize = 2 // segments: 2 + 2 + 2; second fails
+
+	var log captureLogger
+	err := p.embedPendingContext(context.Background(), Options{Batch: true, VectorIndex: true}, &log)
+	if err == nil {
+		t.Fatal("pass must return the segment failure")
+	}
+	remaining, err := db.GetChunksWithoutEmbeddingContext(context.Background(), false)
+	if err != nil {
+		t.Fatalf("fetch remaining: %v", err)
+	}
+	if len(remaining) != 4 {
+		t.Errorf("pending after failure = %d, want 4 (first segment saved)", len(remaining))
+	}
+	if idx.Len() != 2 {
+		t.Errorf("graph len = %d, want 2 (eager prefix already published)", idx.Len())
+	}
+	graphHits, err := idx.Search([]float32{1, 0}, 1)
+	if err != nil {
+		t.Fatalf("graph search: %v", err)
+	}
+	if len(graphHits) != 1 || graphHits[0].Score < 0.99 {
+		t.Errorf("graph search = %v, want the saved prefix serving at ~1.0", graphHits)
+	}
+}

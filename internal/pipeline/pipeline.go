@@ -143,8 +143,9 @@ type Pipeline struct {
 	pageSize int
 	// batchSegmentSize / batchSegmentBytes bound one async provider batch
 	// segment. The batch pass streams keyset pages and flushes a segment
-	// when either bound is reached, so peak memory is one segment — not the
-	// whole pending set. Tests shrink both to force segment boundaries.
+	// when either bound is reached, so peak memory is one segment plus one
+	// in-flight keyset page — not the whole pending set. Tests shrink both
+	// to force segment boundaries.
 	batchSegmentSize  int
 	batchSegmentBytes int
 }
@@ -432,8 +433,9 @@ func (p *Pipeline) embedPendingContext(ctx context.Context, opts Options, log Lo
 // streamBatchPendingChunks runs the async provider batch over the pending
 // set in bounded segments: keyset pages accumulate into a segment buffer,
 // and each segment is uploaded, embedded, and persisted before the next
-// begins. Peak memory is one segment (plus the provider client's per-job
-// copies), never the whole pending set — the previous full fetch held every
+// begins. Peak memory is one segment plus one in-flight keyset page (plus
+// the provider client's per-job copies), never the whole pending set — the
+// previous full fetch held every
 // chunk's decoded content in heap before the first upload. Multimodal
 // models never reach here (rejected up front); image chunks are counted in
 // the upfront WARN and skipped, exactly as the old full-fetch split did.
