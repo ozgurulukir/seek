@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -123,7 +124,13 @@ func TestSkipUnchangedLoadError(t *testing.T) {
 // The failure is forced by closing the DB before sync; orphan cleanup —
 // which would abort on the closed DB first — is bypassed via a scan
 // issue (an unreadable .md file), matching the handler's own guard.
+// The unreadable-file trick is POSIX-only (Windows chmod toggles the
+// read-only attribute, reads still succeed), so the test skips there;
+// the handler path under test is platform-identical.
 func TestMarkdownSkipCheckFailureContinuesAndCounts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod 000 does not block reads on Windows; no scan issue can be forced")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("chmod 000 does not block root reads")
 	}
