@@ -115,6 +115,49 @@ func TestCountChunksWithoutEmbedding_MirrorsFetchPredicate(t *testing.T) {
 	}
 }
 
+// TestPersistChunkEmbeddingsBatchSkipsEmptyEmbeddings pins the empty-update
+// guard inside the batch persist: writing an empty blob would make the chunk
+// non-NULL-embedding (dropping it from the pending set forever) while the
+// vector index never sees it — silent loss. The skipped update must not
+// poison the transaction either: the valid update in the same batch commits.
+func TestPersistChunkEmbeddingsBatchSkipsEmptyEmbeddings(t *testing.T) {
+	s := newTestStore(t)
+	seedPendingChunks(t, s, 2)
+
+	ctx := context.Background()
+	page, err := s.GetChunksWithoutEmbeddingPageContext(ctx, 0, "", 0, 10, false)
+	if err != nil {
+		t.Fatalf("pending page: %v", err)
+	}
+	if len(page) != 2 {
+		t.Fatalf("expected 2 pending chunks, got %d", len(page))
+	}
+
+	if err := s.PersistChunkEmbeddingsBatchContext(ctx, []ChunkEmbeddingUpdate{
+		{ChunkID: page[0].ID, Embedding: []float32{}}, // must be skipped
+		{ChunkID: page[1].ID, Embedding: []float32{0.3, 0.4}},
+	}); err != nil {
+		t.Fatalf("batch persist with an empty embedding: %v", err)
+	}
+
+	// Only the valid embedding leaves the pending set; the skipped chunk must
+	// still be pending so a later pass can embed it.
+	total, _, err := s.CountChunksWithoutEmbeddingContext(ctx, 0, "", false)
+	if err != nil {
+		t.Fatalf("count after batch: %v", err)
+	}
+	if total != 1 {
+		t.Fatalf("expected 1 pending chunk after batch, got %d", total)
+	}
+	remaining, err := s.GetChunksWithoutEmbeddingPageContext(ctx, 0, "", 0, 10, false)
+	if err != nil {
+		t.Fatalf("pending page after batch: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0].ID != page[0].ID {
+		t.Fatalf("remaining pending = %v, want the empty-embedding chunk %d", remaining, page[0].ID)
+	}
+}
+
 func TestCountChunksWithoutEmbedding_CountsImageChunks(t *testing.T) {
 	s := newTestStore(t)
 	col, err := s.CreateCollection("img-count", CollectionTypeImages, t.TempDir(), "*.png")
