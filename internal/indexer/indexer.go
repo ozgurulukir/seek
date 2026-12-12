@@ -239,9 +239,9 @@ func (run *syncRun) recordFailure(path, kind string, err error) {
 	run.addSyncFailure(path, kind, err.Error())
 }
 
-// failFile is the per-file failure path shared by the conversation sync
-// loop: one WARN line (counted toward the sync summary) plus one
-// SyncReport.Errors entry. Callers count the file as failed and continue.
+// failFile is the shared per-file failure path: one WARN line (counted
+// toward the sync summary) plus one SyncReport.Errors entry. Callers
+// count the file as failed and continue with the next file.
 func (run *syncRun) failFile(path, kind, stage string, err error) {
 	run.warnf("  WARN: %s %s: %v\n", stage, path, err)
 	run.recordFailure(path, kind, err)
