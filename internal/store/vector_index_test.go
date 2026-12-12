@@ -792,3 +792,36 @@ func TestDeleteDocumentInvalidatesGeneration(t *testing.T) {
 		t.Errorf("generation after embedded delete = %q, want unproven", got)
 	}
 }
+
+// TestGenerationHashFeedsAgree pins the generation byte stream: the stamp a
+// full sync captures while draining must equal the standalone recomputation,
+// including for a zero-length embedding blob — the row the drain skips from
+// the graph but the generation still hashes. A feed that starts skipping
+// empties drifts the two and this fails.
+func TestGenerationHashFeedsAgree(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	insertVecDoc(t, s, "doc", [][]float32{{1, 0, 0}, {0, 1, 0}})
+	if _, err := s.db.Exec(`UPDATE chunks SET embedding = X'' WHERE seq = 1`); err != nil {
+		t.Fatalf("empty one blob: %v", err)
+	}
+	idx := generationTestIndex(t, s)
+
+	if err := s.SyncVectorIndexContext(context.Background()); err != nil {
+		t.Fatalf("full sync: %v", err)
+	}
+	stamped := idx.ManifestGeneration()
+	if stamped == "" {
+		t.Fatal("full sync must stamp the drain-fed generation")
+	}
+	if stamped == emptyVectorGeneration {
+		t.Fatal("generation of a non-empty DB must differ from the empty-DB generation")
+	}
+	recomputed, err := s.vectorGenerationContext(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stamped != recomputed {
+		t.Errorf("drain-fed generation %q != standalone recomputation %q", stamped, recomputed)
+	}
+}
