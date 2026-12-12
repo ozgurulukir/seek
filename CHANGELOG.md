@@ -20,6 +20,17 @@ All notable changes to `seek` are documented here. This follows
   The per-operation values now travel on a syncRun carried by HandlerDeps,
   built once at the sync entry, so a handler only ever sees its own
   pass's state.
+- **refactor(indexer): move report accounting onto the sync run**: warning
+  counting, report accumulation, and the last-report accessor lived on
+  the Indexer behind a mutex shared with the semantic caches, and callers
+  armed the instance logger per operation on top of an explicit log
+  parameter. The sync run now owns the whole per-operation surface —
+  context, logger, writer, and report — `WithContext`/`WithIndexWriter`/
+  `LastReport` are gone, the mutex narrows to the memoized semantic
+  provider caches it actually guards, and the sync entry takes the
+  caller's logger directly, so the pipeline and the collection service no
+  longer re-arm the shared instance. Warn-once semantic resolution
+  cadence and WARN accounting are unchanged.
 - **fix(extractor,semantic,cmd): bound remote decodes and pin the WARN log
   prefix**: two remote responses were still decoded without a size limit —
   the semantic client's successful `/tag` response and the xberg client's

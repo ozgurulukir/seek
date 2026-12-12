@@ -39,25 +39,6 @@ func (m *fakeIndexWriter) UpsertAndAppendIndex(ctx context.Context, doc store.Do
 	return 84, nil
 }
 
-func TestWithIndexWriter(t *testing.T) {
-	cfg := &config.AppConfig{}
-	writer1 := &fakeIndexWriter{}
-	writer2 := &fakeIndexWriter{}
-
-	idx := NewWithDependencies(cfg, nil, nil, writer1)
-	if idx.writer != writer1 {
-		t.Errorf("NewWithDependencies did not set initial writer correctly")
-	}
-
-	returnedIdx := idx.WithIndexWriter(writer2)
-	if returnedIdx != idx {
-		t.Errorf("WithIndexWriter did not return fluent indexer instance")
-	}
-	if idx.writer != writer2 {
-		t.Errorf("WithIndexWriter did not update writer")
-	}
-}
-
 func TestWriteConversationDocument_ReplaceAndAppend(t *testing.T) {
 	cfg := &config.AppConfig{}
 	mock := &fakeIndexWriter{}
@@ -65,7 +46,7 @@ func TestWriteConversationDocument_ReplaceAndAppend(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	idx.WithContext(ctx)
+	run := idx.newRun(ctx, nopLogger{})
 
 	doc := store.DocumentIndex{
 		CollectionID: 10,
@@ -74,7 +55,7 @@ func TestWriteConversationDocument_ReplaceAndAppend(t *testing.T) {
 	}
 
 	// fromLine == 0 -> replace mode
-	docID, err := idx.writeConversationDocument(doc, 0)
+	docID, err := idx.writeConversationDocument(run, doc, 0)
 	if err != nil {
 		t.Fatalf("unexpected error on replace: %v", err)
 	}
@@ -93,7 +74,7 @@ func TestWriteConversationDocument_ReplaceAndAppend(t *testing.T) {
 
 	// fromLine > 0 -> append mode
 	mock.replaceCalled = false
-	docID, err = idx.writeConversationDocument(doc, 5)
+	docID, err = idx.writeConversationDocument(run, doc, 5)
 	if err != nil {
 		t.Fatalf("unexpected error on append: %v", err)
 	}
@@ -120,12 +101,12 @@ func TestWriteConversationDocument_ErrorPropagation(t *testing.T) {
 
 	doc := store.DocumentIndex{Path: "test.json"}
 
-	_, err := idx.writeConversationDocument(doc, 0)
+	_, err := idx.writeConversationDocument(testRun(idx), doc, 0)
 	if !errors.Is(err, wantErr) {
 		t.Errorf("replace error: got %v, want %v", err, wantErr)
 	}
 
-	_, err = idx.writeConversationDocument(doc, 10)
+	_, err = idx.writeConversationDocument(testRun(idx), doc, 10)
 	if !errors.Is(err, wantErr) {
 		t.Errorf("append error: got %v, want %v", err, wantErr)
 	}

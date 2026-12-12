@@ -96,7 +96,7 @@ func TestSemanticFastFieldsFromService(t *testing.T) {
 	idx := New(cfg, nil)
 	idx.WithLogger(nopLogger{})
 
-	fields := idx.semanticFastFields(context.Background(), "test.pdf", textChunks("some text about go concurrency and channels"))
+	fields := testRun(idx).semanticFastFields("test.pdf", textChunks("some text about go concurrency and channels"))
 	if fields == nil {
 		t.Fatal("semanticFastFields returned nil; want fields from fake service")
 	}
@@ -124,12 +124,12 @@ func TestSemanticFastFieldsDegrade(t *testing.T) {
 	idx := New(cfg, nil)
 	idx.WithLogger(nopLogger{})
 
-	if fields := idx.semanticFastFields(context.Background(), "x.pdf", textChunks("text")); fields != nil {
+	if fields := testRun(idx).semanticFastFields("x.pdf", textChunks("text")); fields != nil {
 		t.Fatalf("want nil fields when service is down, got %v", fields)
 	}
 	// Provider is cached as unavailable: second call must not re-check and
 	// must stay nil.
-	if fields := idx.semanticFastFields(context.Background(), "y.pdf", textChunks("text")); fields != nil {
+	if fields := testRun(idx).semanticFastFields("y.pdf", textChunks("text")); fields != nil {
 		t.Fatalf("second call after degradation must be nil, got %v", fields)
 	}
 }
@@ -140,7 +140,7 @@ func TestSemanticDisabled(t *testing.T) {
 	cfg := cfgFromTest(t, tmp, filepath.Join(tmp, "test.db"))
 	idx := New(cfg, nil)
 	idx.WithLogger(nopLogger{})
-	if fields := idx.semanticFastFields(context.Background(), "x.pdf", textChunks("text")); fields != nil {
+	if fields := testRun(idx).semanticFastFields("x.pdf", textChunks("text")); fields != nil {
 		t.Fatalf("want nil fields when semantic disabled, got %v", fields)
 	}
 }
@@ -150,7 +150,7 @@ func TestSemanticDisabled(t *testing.T) {
 func TestSemanticNilConfig(t *testing.T) {
 	idx := New(nil, nil)
 	idx.WithLogger(nopLogger{})
-	if fields := idx.semanticFastFields(context.Background(), "x.pdf", textChunks("text")); fields != nil {
+	if fields := testRun(idx).semanticFastFields("x.pdf", textChunks("text")); fields != nil {
 		t.Fatalf("want nil fields when cfg is nil, got %v", fields)
 	}
 }
@@ -173,7 +173,7 @@ func TestSemanticSkipsEmptyContentChunks(t *testing.T) {
 	idx.WithLogger(nopLogger{})
 
 	// All empty content → nothing to send → nil fields, no service call.
-	if fields := idx.semanticFastFields(context.Background(), "blanks.pdf", []store.IndexChunk{
+	if fields := testRun(idx).semanticFastFields("blanks.pdf", []store.IndexChunk{
 		{Seq: 0, Content: "   ", ChunkType: store.ChunkTypeImage, ImagePath: "/p.png"},
 		{Seq: 1, Content: "", ChunkType: store.ChunkTypeText},
 	}); fields != nil {
@@ -181,7 +181,7 @@ func TestSemanticSkipsEmptyContentChunks(t *testing.T) {
 	}
 
 	// Image chunk with real page text IS sent (PDF pages carry text here).
-	fields := idx.semanticFastFields(context.Background(), "doc.pdf", []store.IndexChunk{
+	fields := testRun(idx).semanticFastFields("doc.pdf", []store.IndexChunk{
 		{Seq: 0, Content: "Go concurrency and goroutines", ChunkType: store.ChunkTypeImage, ImagePath: "/p.png"},
 		{Seq: 1, Content: "Rust ownership and borrowing", ChunkType: store.ChunkTypeImage, ImagePath: "/q.png"},
 	})
@@ -202,7 +202,7 @@ func TestSemanticOfflineGate(t *testing.T) {
 	var warned string
 	idx.WithLogger(captureLogger{buf: &warned})
 
-	if fields := idx.semanticFastFields(context.Background(), "x.pdf", textChunks("text")); fields != nil {
+	if fields := testRun(idx).semanticFastFields("x.pdf", textChunks("text")); fields != nil {
 		t.Fatalf("want nil fields under offline gate, got %v", fields)
 	}
 	if !strings.Contains(warned, "offline_only") {

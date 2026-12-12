@@ -62,13 +62,17 @@ func (idx *Indexer) BackfillSemantic(ctx context.Context, col *store.Collection,
 	if log == nil {
 		log = defaultLogger{}
 	}
+	// The pass reads chunks and writes semantic state through its own run, so
+	// provider resolution warns (once, on first resolution) through the pass
+	// log exactly as the sync path warns through its run.
+	run := idx.newRun(ctx, log)
 
 	// One recorder per pass owns the basis resolution and every
 	// UpdateSemanticState write below. A fresh instance per pass keeps the
 	// sync path's warn-once cadence independent of backfill passes (resolve
 	// failures are never memoized, so the next pass re-checks health anyway).
-	rec := newSemanticStateRecorder(idx.db, idx.cfg, idx.semanticProvider, nil)
-	basis, ok, err := rec.resolve(ctx)
+	rec := newSemanticStateRecorder(idx.db, idx.cfg)
+	basis, ok, err := rec.resolve(run)
 	if err != nil {
 		// Transient health failure after the provider already resolved (the
 		// service answered at resolution but is not answering /health now):
@@ -110,7 +114,7 @@ func (idx *Indexer) BackfillSemantic(ctx context.Context, col *store.Collection,
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
-		if err := idx.backfillDocument(ctx, rec, cand, &report); err != nil {
+		if err := idx.backfillDocument(run, rec, cand, &report); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return report, ctxErr
 			}
@@ -129,12 +133,12 @@ func (idx *Indexer) BackfillSemantic(ctx context.Context, col *store.Collection,
 // failure or persistence failure); the caller counts it as Failed. All
 // semantic-state writes route through the pass recorder (rec), which owns
 // the basis resolution and the write-side decision table.
-func (idx *Indexer) backfillDocument(ctx context.Context, rec *semanticStateRecorder, cand store.SemanticDocumentState, report *BackfillReport) error {
-	doc, err := idx.db.GetDocumentByIDContext(ctx, cand.DocumentID)
+func (idx *Indexer) backfillDocument(run *syncRun, rec *semanticStateRecorder, cand store.SemanticDocumentState, report *BackfillReport) error {
+	doc, err := idx.db.GetDocumentByIDContext(run.ctx, cand.DocumentID)
 	if err != nil {
 		return fmt.Errorf("load document %d: %w", cand.DocumentID, err)
 	}
-	chunks, err := idx.db.ListChunksForDocumentContext(ctx, cand.DocumentID)
+	chunks, err := idx.db.ListChunksForDocumentContext(run.ctx, cand.DocumentID)
 	if err != nil {
 		return fmt.Errorf("load chunks of %s: %w", doc.Path, err)
 	}
@@ -142,7 +146,7 @@ func (idx *Indexer) backfillDocument(ctx context.Context, rec *semanticStateReco
 	// Per-document desired fingerprint: the identity basis plus a content
 	// hash over the same readable chunks the semantic service sees. A cached
 	// fingerprint that already matches is "current" — nothing to do.
-	desiredFP, err := rec.desiredFingerprint(ctx, chunks)
+	desiredFP, err := rec.desiredFingerprint(run, chunks)
 	if err != nil {
 		// Unreachable after BackfillSemantic's resolve gate (the basis is
 		// memoized for the pass), but guard honestly rather than writing a
@@ -158,14 +162,14 @@ func (idx *Indexer) backfillDocument(ctx context.Context, rec *semanticStateReco
 	// Record the current fingerprint so later passes skip this document
 	// without re-reading its chunks, preserving any native fast fields.
 	if !hasReadableText(chunks) {
-		if err := rec.RecordBackfillCurrent(ctx, cand.DocumentID, doc.ContentHash, chunks, nil); err != nil {
+		if err := rec.RecordBackfillCurrent(run, cand.DocumentID, doc.ContentHash, chunks, nil); err != nil {
 			return fmt.Errorf("finalize empty document %s: %w", doc.Path, err)
 		}
 		report.Processed++
 		return nil
 	}
 
-	fields := idx.semanticFastFields(ctx, doc.Path, chunks)
+	fields := run.semanticFastFields(doc.Path, chunks)
 	if fields == nil {
 		// Enrichment failed (service down, timeout, malformed response — the
 		// no-text case is already excluded above): degrade-on-failure. The
@@ -175,13 +179,13 @@ func (idx *Indexer) backfillDocument(ctx context.Context, rec *semanticStateReco
 		// retried on the next pass instead of being pinned as a permanent
 		// failure. The error status (not the fingerprint) is what guarantees
 		// the retry.
-		if err := rec.RecordBackfillError(ctx, cand.DocumentID, doc.ContentHash, chunks); err != nil {
+		if err := rec.RecordBackfillError(run, cand.DocumentID, doc.ContentHash, chunks); err != nil {
 			return fmt.Errorf("record enrichment failure for %s: %w", doc.Path, err)
 		}
 		return fmt.Errorf("enrichment of %s failed (service down, timeout, or malformed response)", doc.Path)
 	}
 
-	persisted, err := idx.db.FastFields().ListForDocumentContext(ctx, cand.DocumentID)
+	persisted, err := idx.db.FastFields().ListForDocumentContext(run.ctx, cand.DocumentID)
 	if err != nil {
 		return fmt.Errorf("read fast fields of %s: %w", doc.Path, err)
 	}
@@ -205,7 +209,7 @@ func (idx *Indexer) backfillDocument(ctx context.Context, rec *semanticStateReco
 		// would survive a genuine recomputation (review M1).
 		merged = map[string]string{}
 	}
-	if err := rec.RecordBackfillCurrent(ctx, cand.DocumentID, doc.ContentHash, chunks, merged); err != nil {
+	if err := rec.RecordBackfillCurrent(run, cand.DocumentID, doc.ContentHash, chunks, merged); err != nil {
 		return fmt.Errorf("persist enriched fast fields of %s: %w", doc.Path, err)
 	}
 	report.Processed++

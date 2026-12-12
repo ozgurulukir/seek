@@ -1,7 +1,6 @@
 package indexer
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -75,7 +74,7 @@ func TestSemanticChunkCap(t *testing.T) {
 		})
 	}
 
-	fields := idx.semanticFastFields(context.Background(), "large_doc.pdf", chunks)
+	fields := testRun(idx).semanticFastFields("large_doc.pdf", chunks)
 	if fields == nil {
 		t.Fatal("expected non-nil fields")
 	}
@@ -128,7 +127,7 @@ func TestSemanticTagFormattingDeduplicationAndSorting(t *testing.T) {
 	idx := New(cfg, nil)
 	idx.WithLogger(nopLogger{})
 
-	fields := idx.semanticFastFields(context.Background(), "doc.md", textChunks("sample text"))
+	fields := testRun(idx).semanticFastFields("doc.md", textChunks("sample text"))
 	if fields == nil {
 		t.Fatal("expected non-nil fields")
 	}
@@ -211,7 +210,7 @@ func TestSemanticCorpusLanguageFiltering(t *testing.T) {
 			idx := New(cfg, nil)
 			idx.WithLogger(nopLogger{})
 
-			fields := idx.semanticFastFields(context.Background(), "doc.md", textChunks("sample text"))
+			fields := testRun(idx).semanticFastFields("doc.md", textChunks("sample text"))
 			if fields == nil {
 				t.Fatal("expected non-nil fields")
 			}
@@ -261,7 +260,7 @@ func TestSemanticEmptyResultsContract(t *testing.T) {
 	idx := New(cfg, nil)
 	idx.WithLogger(nopLogger{})
 
-	fields := idx.semanticFastFields(context.Background(), "doc.md", textChunks("sample text"))
+	fields := testRun(idx).semanticFastFields("doc.md", textChunks("sample text"))
 	if fields == nil {
 		t.Fatal("semanticFastFields returned nil, want non-nil empty map map[string]string{}")
 	}
@@ -292,13 +291,13 @@ func TestSemanticProviderCachingAndCapabilities(t *testing.T) {
 	idx.WithLogger(captureLogger{buf: &logOutput})
 
 	// First call to semanticProvider resolves health and caches client.
-	p1 := idx.semanticProvider()
+	p1 := testRun(idx).semanticProvider()
 	if p1 == nil {
 		t.Fatal("expected non-nil provider on first call")
 	}
 
 	// Second call should return cached provider without making another /health call.
-	p2 := idx.semanticProvider()
+	p2 := testRun(idx).semanticProvider()
 	if p2 == nil {
 		t.Fatal("expected non-nil provider on second call")
 	}
@@ -335,7 +334,7 @@ func TestSemanticProviderOfflineValidationFailure(t *testing.T) {
 	idx := New(cfg, nil)
 	idx.WithLogger(captureLogger{buf: &warned})
 
-	p := idx.semanticProvider()
+	p := testRun(idx).semanticProvider()
 	if p != nil {
 		t.Errorf("expected nil provider when offline validation fails, got %v", p)
 	}
@@ -353,7 +352,7 @@ func TestSemanticProviderDisabledConfig(t *testing.T) {
 	idx := New(cfg, nil)
 	idx.WithLogger(nopLogger{})
 
-	if p := idx.semanticProvider(); p != nil {
+	if p := testRun(idx).semanticProvider(); p != nil {
 		t.Errorf("expected nil provider when semantic disabled, got %v", p)
 	}
 }
@@ -363,7 +362,7 @@ func TestSemanticProviderNilConfig(t *testing.T) {
 	idx := New(nil, nil)
 	idx.WithLogger(nopLogger{})
 
-	if p := idx.semanticProvider(); p != nil {
+	if p := testRun(idx).semanticProvider(); p != nil {
 		t.Errorf("expected nil provider when idx.cfg is nil, got %v", p)
 	}
 }

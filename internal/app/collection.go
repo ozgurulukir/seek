@@ -424,13 +424,12 @@ func (s *CollectionService) Backfill(ctx context.Context, name string, log pipel
 	if err := s.requireDeps("store", "indexer"); err != nil {
 		return indexer.BackfillReport{}, err
 	}
-	// Route indexer diagnostics to the caller's logger (stderr from cmd)
-	// instead of the Indexer's stdout default (review 2026-09-17 L15).
-	s.indexer.WithLogger(log)
 	col, err := s.collectionByName(name)
 	if err != nil {
 		return indexer.BackfillReport{}, err
 	}
+	// BackfillSemantic routes diagnostics to the caller's logger (stderr
+	// from cmd) instead of the Indexer's stdout default.
 	return s.indexer.BackfillSemantic(ctx, col, log)
 }
 

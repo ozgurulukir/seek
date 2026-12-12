@@ -21,13 +21,13 @@ func (idx *Indexer) syncImage(run *syncRun, col *store.Collection) error {
 		diskPaths[f.Path] = true
 	}
 	if len(scanIssues) == 0 {
-		if _, err := idx.safeCleanupOrphans(col, diskPaths, "images"); err != nil {
+		if _, err := idx.safeCleanupOrphans(run, col, diskPaths, "images"); err != nil {
 			return fmt.Errorf("cleanup images: %w", err)
 		}
 	} else {
 		for _, issue := range scanIssues {
-			idx.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
-			idx.recordFailure(issue.Path, "scan", issue.Err)
+			run.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
+			run.recordFailure(issue.Path, "scan", issue.Err)
 		}
 	}
 
@@ -37,7 +37,7 @@ func (idx *Indexer) syncImage(run *syncRun, col *store.Collection) error {
 		if err := run.ctx.Err(); err != nil {
 			return err
 		}
-		_, unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
+		_, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 		if err != nil {
 			return fmt.Errorf("image skip check %s: %w", f.Path, err)
 		}
@@ -55,18 +55,18 @@ func (idx *Indexer) syncImage(run *syncRun, col *store.Collection) error {
 			Mtime:        f.Mtime,
 			FTSContent:   f.Name,
 			Chunks:       chunks,
-			FastFields:   idx.enricher.Enrich(run.ctx, col.Type, f.Name, nil, chunks),
+			FastFields:   idx.enricher.Enrich(run, col.Type, f.Name, nil, chunks),
 		})
 		if err != nil {
-			idx.warnf("  WARN: index %s: %v\n", f.Path, err)
-			idx.recordFailure(f.Path, "persistence", err)
+			run.warnf("  WARN: index %s: %v\n", f.Path, err)
+			run.recordFailure(f.Path, "persistence", err)
 			failed++
 			continue
 		}
 		indexed++
 	}
 
-	idx.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
+	run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
 	run.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)
 	if failed > 0 {
 		run.log.Printf(", %d failed", failed)
@@ -86,13 +86,13 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 		diskPaths[f.Path] = true
 	}
 	if len(scanIssues) == 0 {
-		if _, err := idx.safeCleanupOrphans(col, diskPaths, "PDFs"); err != nil {
+		if _, err := idx.safeCleanupOrphans(run, col, diskPaths, "PDFs"); err != nil {
 			return fmt.Errorf("cleanup PDFs: %w", err)
 		}
 	} else {
 		for _, issue := range scanIssues {
-			idx.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
-			idx.recordFailure(issue.Path, "scan", issue.Err)
+			run.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
+			run.recordFailure(issue.Path, "scan", issue.Err)
 		}
 	}
 
@@ -107,7 +107,7 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 		if err := run.ctx.Err(); err != nil {
 			return err
 		}
-		_, unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
+		_, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 		if err != nil {
 			return fmt.Errorf("PDF skip check %s: %w", f.Path, err)
 		}
@@ -118,12 +118,12 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 
 		res, err := ext.Extract(run.ctx, f.Path)
 		if err != nil {
-			idx.warnf("  WARN: extract %s: %v\n", f.Path, err)
-			idx.recordFailure(f.Path, "extraction", err)
+			run.warnf("  WARN: extract %s: %v\n", f.Path, err)
+			run.recordFailure(f.Path, "extraction", err)
 			failed++
 			continue
 		}
-		idx.warnExtraction(f.Path, res)
+		run.warnExtraction(f.Path, res)
 
 		pageCount := len(res.Pages)
 		var pageText strings.Builder
@@ -155,7 +155,7 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 			pageText.WriteString(res.Content)
 		}
 
-		fastFields := idx.enricher.Enrich(run.ctx, col.Type, f.Name, nil, indexChunks)
+		fastFields := idx.enricher.Enrich(run, col.Type, f.Name, nil, indexChunks)
 		docID, err := run.writer.UpsertAndReplaceIndex(run.ctx, store.DocumentIndex{
 			CollectionID: col.ID,
 			Path:         f.Path,
@@ -168,13 +168,13 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 			FastFields:   fastFields,
 		})
 		if err != nil {
-			idx.warnf("  WARN: index %s: %v\n", f.Path, err)
-			idx.recordFailure(f.Path, "persistence", err)
+			run.warnf("  WARN: index %s: %v\n", f.Path, err)
+			run.recordFailure(f.Path, "persistence", err)
 			failed++
 			continue
 		}
-		if err := idx.recordSemanticSyncState(run.ctx, col.Type, docID, fastFields, indexChunks); err != nil {
-			idx.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
+		if err := idx.recordSemanticSyncState(run, col.Type, docID, fastFields, indexChunks); err != nil {
+			run.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
 		}
 
 		indexed++
@@ -185,7 +185,7 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 		}
 	}
 
-	idx.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
+	run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
 	run.log.Printf("PDFs: %d indexed, %d unchanged", indexed, skipped)
 	if failed > 0 {
 		run.log.Printf(", %d failed", failed)

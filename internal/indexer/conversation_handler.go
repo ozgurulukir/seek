@@ -9,7 +9,7 @@ import (
 )
 
 func (idx *Indexer) syncClaude(run *syncRun, col *store.Collection) error {
-	return idx.syncConversation(col, func() ([]source.ConversationFile, []source.ScanIssue, error) {
+	return idx.syncConversation(run, col, func() ([]source.ConversationFile, []source.ScanIssue, error) {
 		return source.ScanClaudeFilesContext(run.ctx)
 	}, func(path string, fromLine int) (ConversationBatch, error) {
 		convID := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
@@ -30,7 +30,7 @@ func (idx *Indexer) syncClaude(run *syncRun, col *store.Collection) error {
 
 func (idx *Indexer) syncCodex(run *syncRun, col *store.Collection) error {
 	threadNames := source.LoadCodexThreadNamesContext(run.ctx)
-	return idx.syncConversation(col, func() ([]source.ConversationFile, []source.ScanIssue, error) {
+	return idx.syncConversation(run, col, func() ([]source.ConversationFile, []source.ScanIssue, error) {
 		return source.ScanCodexFilesContext(run.ctx)
 	}, func(path string, fromLine int) (ConversationBatch, error) {
 		msgs, sessionID, imgs, imageIssues, err := source.ParseCodexFileWithImagesContext(run.ctx, path, fromLine)

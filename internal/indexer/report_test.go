@@ -13,7 +13,7 @@ func TestSyncCollectionWithReport_ClassifiesUnsupportedCollection(t *testing.T) 
 	report, err := idx.SyncCollectionWithReport(context.Background(), &store.Collection{
 		Name: "future",
 		Type: store.CollectionType("new-format"),
-	})
+	}, nil)
 	if err == nil {
 		t.Fatal("expected unknown collection error")
 	}
@@ -27,7 +27,7 @@ func TestSyncCollectionWithReport_ClassifiesUnsupportedCollection(t *testing.T) 
 
 func TestSyncCollectionWithReport_ClassifiesInvalidCollection(t *testing.T) {
 	idx := New(&config.AppConfig{}, nil)
-	report, err := idx.SyncCollectionWithReport(context.Background(), nil)
+	report, err := idx.SyncCollectionWithReport(context.Background(), nil, nil)
 	if err == nil {
 		t.Fatal("expected nil collection error")
 	}

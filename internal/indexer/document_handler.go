@@ -22,13 +22,13 @@ func (idx *Indexer) syncDocuments(run *syncRun, col *store.Collection) error {
 		diskPaths[f.Path] = true
 	}
 	if len(scanIssues) == 0 {
-		if _, err := idx.safeCleanupOrphans(col, diskPaths, "documents"); err != nil {
+		if _, err := idx.safeCleanupOrphans(run, col, diskPaths, "documents"); err != nil {
 			return fmt.Errorf("cleanup documents: %w", err)
 		}
 	} else {
 		for _, issue := range scanIssues {
-			idx.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
-			idx.recordFailure(issue.Path, "scan", issue.Err)
+			run.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
+			run.recordFailure(issue.Path, "scan", issue.Err)
 		}
 	}
 
@@ -51,7 +51,7 @@ func (idx *Indexer) syncDocuments(run *syncRun, col *store.Collection) error {
 		}
 	}
 
-	idx.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Unsupported: unsupported, Failed: failed})
+	run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Unsupported: unsupported, Failed: failed})
 	run.log.Printf("Documents: %d indexed, %d unchanged", indexed, skipped)
 	if unsupported > 0 {
 		run.log.Printf(", %d unsupported", unsupported)
@@ -73,30 +73,30 @@ const (
 )
 
 func (idx *Indexer) syncDocumentFile(run *syncRun, col *store.Collection, f source.DocumentFile, ext extractor.Extractor) docSyncStatus {
-	_, unchanged, err := idx.skipUnchanged(col, f.Path, f.ContentHash, f.Mtime)
+	_, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 	if err != nil {
-		idx.recordFailure(f.Path, "persistence", err)
+		run.recordFailure(f.Path, "persistence", err)
 		return docStatusFailed
 	}
 	if unchanged {
 		return docStatusSkipped
 	}
 	if !ext.Supports(f.Path) {
-		idx.addSyncFailure(f.Path, "unsupported", "extractor does not support file")
+		run.addSyncFailure(f.Path, "unsupported", "extractor does not support file")
 		return docStatusUnsupported
 	}
 
 	res, err := ext.Extract(run.ctx, f.Path)
 	if err != nil {
-		idx.warnf("  WARN: extract %s: %v\n", f.Path, err)
-		idx.recordFailure(f.Path, "extraction", err)
+		run.warnf("  WARN: extract %s: %v\n", f.Path, err)
+		run.recordFailure(f.Path, "extraction", err)
 		return docStatusFailed
 	}
-	idx.warnExtraction(f.Path, res)
+	run.warnExtraction(f.Path, res)
 	lineCount := strings.Count(res.Content, "\n") + 1
 	maxSize, overlap := idx.chunkSize()
 	docChunks := toIndexChunks(chunk.ChunkMarkdown(res.Content, maxSize, overlap), true)
-	fastFields := idx.enricher.Enrich(run.ctx, col.Type, f.Path, nil, docChunks)
+	fastFields := idx.enricher.Enrich(run, col.Type, f.Path, nil, docChunks)
 	docID, err := run.writer.UpsertAndReplaceIndex(run.ctx, store.DocumentIndex{
 		CollectionID: col.ID,
 		Path:         f.Path,
@@ -109,12 +109,12 @@ func (idx *Indexer) syncDocumentFile(run *syncRun, col *store.Collection, f sour
 		FastFields:   fastFields,
 	})
 	if err != nil {
-		idx.warnf("  WARN: index %s: %v\n", f.Path, err)
-		idx.recordFailure(f.Path, "persistence", err)
+		run.warnf("  WARN: index %s: %v\n", f.Path, err)
+		run.recordFailure(f.Path, "persistence", err)
 		return docStatusFailed
 	}
-	if err := idx.recordSemanticSyncState(run.ctx, col.Type, docID, fastFields, docChunks); err != nil {
-		idx.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
+	if err := idx.recordSemanticSyncState(run, col.Type, docID, fastFields, docChunks); err != nil {
+		run.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
 	}
 	return docStatusIndexed
 }

@@ -49,16 +49,13 @@ import (
 // content hash is layered on top — the recorder centralizes all three
 // invariants that were previously hand-assembled in five UpdateSemanticState
 // call sites with the contract prose duplicated across ~10 comment sites.
+//
+// The recorder methods take the syncRun so context, warn accounting, and the
+// provider resolution come from the triggering pass; only the memoized basis
+// and the warn-once flag live on the (shared) recorder itself.
 type semanticStateRecorder struct {
-	db       *store.Store
-	cfg      *config.AppConfig
-	provider func() semantic.Provider
-	// warnf reports the sync-path resolve failure once per recorder
-	// instance; nil discards (the backfill warns through its own pass log).
-	// A bare func (not the Logger interface) is deliberate: the sync path
-	// must warn through idx.warnf so the failure also counts toward
-	// report.Warnings, which a plain Logger call would not do.
-	warnf func(format string, v ...any)
+	db  *store.Store
+	cfg *config.AppConfig
 	// mu guards the memoized basis and the warn-once flag. Sync runs
 	// sequentially today, but the recorder is shared across documents, so
 	// the same lock discipline as the Indexer applies.
@@ -68,12 +65,10 @@ type semanticStateRecorder struct {
 	basisFailed bool
 }
 
-func newSemanticStateRecorder(db *store.Store, cfg *config.AppConfig, provider func() semantic.Provider, warnf func(format string, v ...any)) *semanticStateRecorder {
+func newSemanticStateRecorder(db *store.Store, cfg *config.AppConfig) *semanticStateRecorder {
 	return &semanticStateRecorder{
-		db:       db,
-		cfg:      cfg,
-		provider: provider,
-		warnf:    warnf,
+		db:  db,
+		cfg: cfg,
 	}
 }
 
@@ -84,7 +79,7 @@ func newSemanticStateRecorder(db *store.Store, cfg *config.AppConfig, provider f
 // provider exists but its health check failed (a half-up service answering
 // /tag but not /health) — the failure is also not memoized, so every call
 // retries, but the sync path warns only on the first failure per recorder.
-func (r *semanticStateRecorder) resolve(ctx context.Context) (store.SemanticFingerprint, bool, error) {
+func (r *semanticStateRecorder) resolve(run *syncRun) (store.SemanticFingerprint, bool, error) {
 	r.mu.Lock()
 	if r.basisSet {
 		b := r.basis
@@ -93,14 +88,14 @@ func (r *semanticStateRecorder) resolve(ctx context.Context) (store.SemanticFing
 	}
 	r.mu.Unlock()
 
-	p := r.provider()
+	p := run.semanticProvider()
 	if p == nil {
 		// Disabled or service down: there is no identity to record against.
 		// Do not memoize this miss — the provider cache itself is
 		// authoritative and a later call may see a resolved basis.
 		return store.SemanticFingerprint{}, false, nil
 	}
-	basis, err := r.computeBasis(ctx, p)
+	basis, err := r.computeBasis(run.ctx, p)
 	if err != nil {
 		return store.SemanticFingerprint{}, false, err
 	}
@@ -131,6 +126,7 @@ func (r *semanticStateRecorder) resolve(ctx context.Context) (store.SemanticFing
 // added to SemanticConfig, it must be folded into the basis resolve()
 // computes so a model change invalidates documents (review minor:
 // model-name identity).
+
 func (r *semanticStateRecorder) computeBasis(ctx context.Context, p semantic.Provider) (store.SemanticFingerprint, error) {
 	basis := store.SemanticFingerprint{SchemaVersion: store.SemanticSchemaVersion}
 	if r.cfg == nil {
@@ -180,7 +176,7 @@ func (r *semanticStateRecorder) computeBasis(ctx context.Context, p semantic.Pro
 //   - non-nil (even empty): enrichment succeeded, possibly recomputing to
 //     nothing; the document is marked current with the full desired
 //     fingerprint so later passes/backfills skip it.
-func (r *semanticStateRecorder) RecordSyncOutcome(ctx context.Context, colType store.CollectionType, docID int64, fastFields map[string]string, chunks []store.IndexChunk) error {
+func (r *semanticStateRecorder) RecordSyncOutcome(run *syncRun, colType store.CollectionType, docID int64, fastFields map[string]string, chunks []store.IndexChunk) error {
 	if docID == 0 || !semanticEligible(colType) {
 		return nil
 	}
@@ -189,7 +185,7 @@ func (r *semanticStateRecorder) RecordSyncOutcome(ctx context.Context, colType s
 	}
 	// Both remaining paths persist semantic state, so read the document's
 	// current content hash here: semantic_source_hash mirrors documents.content_hash.
-	doc, err := r.db.GetDocumentByIDContext(ctx, docID)
+	doc, err := r.db.GetDocumentByIDContext(run.ctx, docID)
 	if err != nil {
 		return fmt.Errorf("load document %d: %w", docID, err)
 	}
@@ -199,9 +195,9 @@ func (r *semanticStateRecorder) RecordSyncOutcome(ctx context.Context, colType s
 		// stale query re-selects this document (semantic_basis != desiredBasis)
 		// and the next backfill re-enriches it. Pass nil fast fields so
 		// previously stored semantic fields are preserved.
-		return r.db.UpdateSemanticState(ctx, docID, "", "", doc.ContentHash, store.SemanticStatusStale, nil)
+		return r.db.UpdateSemanticState(run.ctx, docID, "", "", doc.ContentHash, store.SemanticStatusStale, nil)
 	}
-	basis, ok, err := r.resolve(ctx)
+	basis, ok, err := r.resolve(run)
 	if err != nil {
 		// Half-up service: the enrichment itself succeeded, so record nothing
 		// — documents keep their previous fingerprint and are re-selected by a
@@ -211,8 +207,8 @@ func (r *semanticStateRecorder) RecordSyncOutcome(ctx context.Context, colType s
 		first := !r.basisFailed
 		r.basisFailed = true
 		r.mu.Unlock()
-		if first && r.warnf != nil {
-			r.warnf("  WARN: semantic state not recorded this sync (service health check failed): %v\n", err)
+		if first {
+			run.warnf("  WARN: semantic state not recorded this sync (service health check failed): %v\n", err)
 		}
 		return nil
 	}
@@ -226,7 +222,7 @@ func (r *semanticStateRecorder) RecordSyncOutcome(ctx context.Context, colType s
 	identity := basis.Compute()
 	basis.ContentHash = semanticContentHash(chunks)
 	fullFP := basis.Compute()
-	return r.db.UpdateSemanticState(ctx, docID, fullFP, identity, doc.ContentHash, store.SemanticStatusCurrent, nil)
+	return r.db.UpdateSemanticState(run.ctx, docID, fullFP, identity, doc.ContentHash, store.SemanticStatusCurrent, nil)
 }
 
 // RecordBackfillCurrent records a document as semantically current with the
@@ -240,12 +236,12 @@ func (r *semanticStateRecorder) RecordSyncOutcome(ctx context.Context, colType s
 //   - non-nil (even empty): replace the stored fast fields — the explicit
 //     clear for a successful recompute-to-nothing with no native fields
 //     remaining (review M1).
-func (r *semanticStateRecorder) RecordBackfillCurrent(ctx context.Context, docID int64, sourceHash string, chunks []store.IndexChunk, fields map[string]string) error {
-	desiredFP, identity, err := r.resolveDesired(ctx, chunks)
+func (r *semanticStateRecorder) RecordBackfillCurrent(run *syncRun, docID int64, sourceHash string, chunks []store.IndexChunk, fields map[string]string) error {
+	desiredFP, identity, err := r.resolveDesired(run, chunks)
 	if err != nil {
 		return err
 	}
-	return r.db.UpdateSemanticState(ctx, docID, desiredFP, identity, sourceHash, store.SemanticStatusCurrent, fields)
+	return r.db.UpdateSemanticState(run.ctx, docID, desiredFP, identity, sourceHash, store.SemanticStatusCurrent, fields)
 }
 
 // RecordBackfillError records a failed enrichment with the FULL desired
@@ -253,12 +249,12 @@ func (r *semanticStateRecorder) RecordBackfillCurrent(ctx context.Context, docID
 // whose semantic_status = 'error', so the document is retried on the next
 // pass instead of being pinned as a permanent failure. The error status (not
 // the fingerprint) is what guarantees the retry.
-func (r *semanticStateRecorder) RecordBackfillError(ctx context.Context, docID int64, sourceHash string, chunks []store.IndexChunk) error {
-	desiredFP, identity, err := r.resolveDesired(ctx, chunks)
+func (r *semanticStateRecorder) RecordBackfillError(run *syncRun, docID int64, sourceHash string, chunks []store.IndexChunk) error {
+	desiredFP, identity, err := r.resolveDesired(run, chunks)
 	if err != nil {
 		return err
 	}
-	return r.db.UpdateSemanticState(ctx, docID, desiredFP, identity, sourceHash, store.SemanticStatusError, nil)
+	return r.db.UpdateSemanticState(run.ctx, docID, desiredFP, identity, sourceHash, store.SemanticStatusError, nil)
 }
 
 // resolveDesired resolves the semantic basis and derives both fingerprints:
@@ -267,8 +263,8 @@ func (r *semanticStateRecorder) RecordBackfillError(ctx context.Context, docID i
 // through it so the fingerprint invariants and the "semantic basis
 // unresolved" wrapping exist exactly once (the wording is asserted in
 // semantic_state_test.go).
-func (r *semanticStateRecorder) resolveDesired(ctx context.Context, chunks []store.IndexChunk) (desired, identity string, err error) {
-	basis, ok, resolveErr := r.resolve(ctx)
+func (r *semanticStateRecorder) resolveDesired(run *syncRun, chunks []store.IndexChunk) (desired, identity string, err error) {
+	basis, ok, resolveErr := r.resolve(run)
 	if !ok {
 		if resolveErr != nil {
 			return "", "", fmt.Errorf("semantic basis unresolved: %w", resolveErr)
@@ -284,8 +280,8 @@ func (r *semanticStateRecorder) resolveDesired(ctx context.Context, chunks []sto
 // chunk-based content hash) for the per-document skip check, reporting an
 // error when the basis is unresolved — the same wrapping as the
 // RecordBackfill* methods.
-func (r *semanticStateRecorder) desiredFingerprint(ctx context.Context, chunks []store.IndexChunk) (string, error) {
-	desiredFP, _, err := r.resolveDesired(ctx, chunks)
+func (r *semanticStateRecorder) desiredFingerprint(run *syncRun, chunks []store.IndexChunk) (string, error) {
+	desiredFP, _, err := r.resolveDesired(run, chunks)
 	return desiredFP, err
 }
 
@@ -321,8 +317,8 @@ func hasReadableText(chunks []store.IndexChunk) bool {
 // call (document_handler, media_handlers, the conversation path); it routes
 // through the indexer-level recorder so the basis is resolved once per
 // indexer instance and the resolve failure warns once per instance.
-func (idx *Indexer) recordSemanticSyncState(ctx context.Context, colType store.CollectionType, docID int64, fastFields map[string]string, chunks []store.IndexChunk) error {
-	return idx.semanticState().RecordSyncOutcome(ctx, colType, docID, fastFields, chunks)
+func (idx *Indexer) recordSemanticSyncState(run *syncRun, colType store.CollectionType, docID int64, fastFields map[string]string, chunks []store.IndexChunk) error {
+	return idx.semanticState().RecordSyncOutcome(run, colType, docID, fastFields, chunks)
 }
 
 // semanticState returns the Indexer-level recorder, creating it lazily on
@@ -334,7 +330,7 @@ func (idx *Indexer) semanticState() *semanticStateRecorder {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	if idx.semState == nil {
-		idx.semState = newSemanticStateRecorder(idx.db, idx.cfg, idx.semanticProvider, idx.warnf)
+		idx.semState = newSemanticStateRecorder(idx.db, idx.cfg)
 	}
 	return idx.semState
 }
