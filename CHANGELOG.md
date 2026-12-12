@@ -16,6 +16,38 @@ All notable changes to `seek` are documented here. This follows
   realtime: a deferred pass publishes its saved prefix even when a later
   segment fails, and unsaved chunks stay pending for retry. Text/image
   split, pending accounting, and log lines are unchanged.
+- **fix(store): stamp vector-index generation at publish time**: the HNSW
+  manifest generation was recomputed from SQLite at `Close`/`Flush` time, so
+  any DB↔graph drift that began and ended before the flush (failed deferred
+  publish, partial eager add, failed restore sync) was certified current and
+  the stale graph survived recovery. The generation is now provenance: the
+  full sync captures it during its scan and publishes it atomically with the
+  graph, every unreconciled mutation (persist, purge, bare add/clear,
+  embedded insert, restore) invalidates it to unproven, incremental sync
+  re-establishes it only when it provably reconciled graph and DB, flush
+  stamps whatever provenance the graph carries, and recovery rebuilds from
+  unproven. Manifest version bumps 2→3, so pre-fix manifests rebuild once on
+  upgrade. The empty-DB generation (`sha256("")`) is proven-empty and does
+  not rebuild on every open.
+- **fix(indexer): unify skip-check failures to continue-and-count**: a
+  failed hash-skip load aborted the whole sync pass (discarding the
+  report and skipping embedding) in the markdown, image, and PDF handlers,
+  while documents/code/conversations recorded the file and continued;
+  documents also failed silently without a WARN line. Every handler now
+  records a per-file `persistence` failure and continues, and the policy
+  is documented on `skipUnchanged`. The documents loop also gained the
+  per-file context-cancellation check the other handlers already had.
+- **fix(source): sanitize image prefixes before truncating**: Claude and
+  Codex image-cache prefixes truncated the session/conversation id by
+  bytes before sanitizing, so a multi-byte rune could be split and the
+  surviving prefix depended on byte position rather than rune count. Both
+  parsers now share an `imagePrefix` helper that sanitizes first (pure
+  ASCII output) and then truncates; UUID/ASCII ids are byte-identical.
+- **test: cover main.go in the WARN-prefix guard**: `TestWarnPrefixConvention`
+  scanned only `cmd` and `internal`, so a `warning:` spelling in root-level
+  `main.go` would have escaped the convention. The guard now includes
+  `main.go` and documents the deliberate substring strictness and the
+  `third_party/` exclusion.
 - **fix(indexer): stop re-fetching the document during conversation sync**:
   the conversation path loaded the existing document for the hash-based
   skip check and then re-ran the same point SELECT before the delta parse.

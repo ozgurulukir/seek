@@ -552,6 +552,10 @@ func (s *Store) RestoreEmbeddingSpace(ctx context.Context, backup *EmbeddingSpac
 	if backup == nil {
 		return nil
 	}
+	// The restore rewrites chunks wholesale (bypassing purge/Persist); the
+	// post-commit full sync re-establishes provenance, and if it fails the
+	// graph must not keep certifying the pre-restore DB state.
+	s.invalidateVectorGeneration()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin embedding space restore: %w", err)
@@ -692,6 +696,10 @@ func replacementVectorIndex(current VectorIndex, profile *EmbeddingProfile) (Vec
 		}
 		replacement.persistPath = index.persistPath
 		replacement.configFingerprint = profile.ComputeFingerprint()
+		// A fresh replacement must rewrite the manifest on flush even if
+		// no sync runs before close; otherwise the previous profile's
+		// manifest lingers on disk until fingerprint mismatch rejects it.
+		replacement.dirty = true
 		return replacement, nil
 	case *linearIndex:
 		return newLinearIndex(dimension), nil

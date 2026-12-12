@@ -92,6 +92,9 @@ func (s *Store) InsertChunkWithLines(docID int64, seq int, content string, start
 		`INSERT INTO chunks (document_id, seq, content, content_zstd, embedding, chunk_type, image_path, start_line, end_line, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
 		docID, seq, content, contentZstd, encodeEmbedding(embedding), ChunkTypeText, startLine, endLine, now,
 	)
+	if err == nil && len(embedding) > 0 {
+		s.invalidateVectorGeneration()
+	}
 	return err
 }
 
@@ -171,6 +174,9 @@ func (s *Store) InsertImageChunk(docID int64, seq int, context string, imagePath
 		`INSERT INTO chunks (document_id, seq, content, content_zstd, embedding, chunk_type, image_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		docID, seq, context, contentZstd, encodeEmbedding(embedding), ChunkTypeImage, imagePath, now,
 	)
+	if err == nil && len(embedding) > 0 {
+		s.invalidateVectorGeneration()
+	}
 	return err
 }
 
@@ -204,6 +210,18 @@ func (s *Store) PersistChunkEmbeddingsBatchContext(ctx context.Context, updates 
 	if len(updates) == 0 {
 		return nil
 	}
+	// A replacement for an ID already in the live graph makes the graph's
+	// values stale — invisible to the ID-only incremental scan — until a
+	// full sync rebuilds from SQLite. Checked against the pre-transaction
+	// graph; a rolled-back persist over-sets the flag (safe direction).
+	if vector := s.vector(); vector != nil {
+		for _, u := range updates {
+			if len(u.Embedding) > 0 && vector.Contains(u.ChunkID) {
+				s.vectorValuesStale = true
+				break
+			}
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin transaction for batch embedding update: %w", err)
@@ -234,6 +252,13 @@ func (s *Store) PersistChunkEmbeddingsBatchContext(ctx context.Context, updates 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit batch embedding update: %w", err)
 	}
+	// SQLite now differs from the live graph until a sync reconciles it.
+	// PublishChunkEmbeddingsBatchContext reconciles replacements via a full
+	// rebuild and fresh IDs via Add, but even then the generation stays
+	// unproven until a sync re-proves it; deferred passes reconcile at
+	// publish. Mark provenance unproven so a flush in between cannot
+	// certify the stale graph.
+	s.invalidateVectorGeneration()
 	return nil
 }
 
