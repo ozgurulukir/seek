@@ -480,7 +480,10 @@ func (p *Pipeline) streamBatchPendingChunks(ctx context.Context, opts Options, l
 		if len(segment) == 0 {
 			return nil
 		}
-		if !announced {
+		// Announce once per pass, but only when a batch client exists:
+		// embedBatchContext would otherwise fail the pass right after a
+		// banner claiming a batch job was submitted.
+		if !announced && p.provider.Batch != nil {
 			log.Printf("Using Batch API (async, 50%% cheaper)...\n")
 			announced = true
 		}

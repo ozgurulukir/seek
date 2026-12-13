@@ -391,6 +391,21 @@ func TestPendingPageSize(t *testing.T) {
 	}
 }
 
+// TestNewDerivesPageSizeFromChunkMaxSize pins the New() wiring: the
+// configured Chunk.MaxSize reaches the pipeline's pageSize field (the
+// pure derivation alone would not catch a disconnected New), and a nil
+// config keeps the default page.
+func TestNewDerivesPageSizeFromChunkMaxSize(t *testing.T) {
+	cfg := &config.AppConfig{Config: config.Config{}}
+	cfg.Config.Chunk.MaxSize = 100 << 10
+	if got := New(cfg, nil, nil, embed.Provider{}).pageSize; got != 81 {
+		t.Errorf("New with 100 KiB MaxSize: pageSize = %d, want 81", got)
+	}
+	if got := New(nil, nil, nil, embed.Provider{}).pageSize; got != batchPendingChunkPage {
+		t.Errorf("New with nil cfg: pageSize = %d, want %d", got, batchPendingChunkPage)
+	}
+}
+
 // TestBatchPassExactSegmentMultiple pins the boundary where the pending
 // count is an exact multiple of the segment size: the final flush must not
 // emit an empty provider job, and nothing stays pending.
