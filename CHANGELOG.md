@@ -53,7 +53,10 @@ All notable changes to `seek` are documented here. This follows
   override stays silent as before. When the override directory itself is
   shadowed by a plain file, `List` warns once for that root cause instead
   of once per embedded schema; genuinely unreadable override files in a
-  real directory still warn per file.
+  real directory still warn per file. The same single WARN now also covers
+  a plain file at any ancestor of the override directory and a directory
+  without execute permission, which previously warned once per schema
+  (or, on Windows, not at all).
 - **fix(pipeline): stream the async batch pass in bounded segments**: the
   batch embed pass fetched the entire pending set into memory (decoded
   content included) and uploaded it as one provider job, so a fresh index
