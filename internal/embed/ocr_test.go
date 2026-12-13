@@ -85,24 +85,28 @@ func TestOCRClientDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
-// TestOCRClientRejectsRedirectsOnAnyEndpoint pins the no-redirect policy for
-// remote endpoints as well: the loopback isolation in newHTTPClient must not
-// be the only reason the OCR client refuses to follow redirects, because OCR
-// requests carry private document images.
-func TestOCRClientRejectsRedirectsOnAnyEndpoint(t *testing.T) {
-	endpoints := []string{
-		"http://127.0.0.1:8080/v1",
-		"https://ocr.example.com/compatible-mode/v1",
+// TestOCRClientRedirectPolicy pins the redirect policy per endpoint class:
+// a loopback endpoint refuses every redirect (isolation), while a remote
+// endpoint refuses only cross-origin ones — OCR payloads carry private
+// document images, so a 307/308 must never re-send them to another host.
+func TestOCRClientRedirectPolicy(t *testing.T) {
+	loopback := NewOCRClient("http://127.0.0.1:8080/v1", "k", "test-model", 0).http
+	if err := loopback.CheckRedirect(nil, nil); err != http.ErrUseLastResponse {
+		t.Errorf("loopback CheckRedirect = %v, want %v", err, http.ErrUseLastResponse)
 	}
-	for _, ep := range endpoints {
-		client := NewOCRClient(ep, "k", "test-model", 0).http
-		if client.CheckRedirect == nil {
-			t.Errorf("endpoint %s: CheckRedirect is nil, want no-redirect policy", ep)
-			continue
-		}
-		if err := client.CheckRedirect(nil, nil); err != http.ErrUseLastResponse {
-			t.Errorf("endpoint %s: CheckRedirect = %v, want %v", ep, err, http.ErrUseLastResponse)
-		}
+
+	remote := NewOCRClient("https://ocr.example.com/compatible-mode/v1", "k", "test-model", 0).http
+	if remote.CheckRedirect == nil {
+		t.Fatal("remote endpoint has no redirect policy")
+	}
+	first, _ := http.NewRequest("POST", "https://ocr.example.com/compatible-mode/v1/chat", nil)
+	same, _ := http.NewRequest("POST", "https://ocr.example.com/compatible-mode/v1/chat", nil)
+	if err := remote.CheckRedirect(same, []*http.Request{first}); err != nil {
+		t.Errorf("same-origin redirect refused: %v", err)
+	}
+	cross, _ := http.NewRequest("POST", "https://other.example.net/chat", nil)
+	if err := remote.CheckRedirect(cross, []*http.Request{first}); err == nil {
+		t.Error("cross-origin redirect was allowed")
 	}
 }
 

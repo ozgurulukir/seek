@@ -191,3 +191,39 @@ func TestEffectiveConfig(t *testing.T) {
 		t.Fatalf("configured base url not used: %q", got)
 	}
 }
+
+// TestRemoteClientRedirectPolicy pins the shared policy on the remote side:
+// same-origin redirects are followed, cross-origin ones refused so a /tag
+// request's corpus text cannot be re-sent to another host.
+func TestRemoteClientRedirectPolicy(t *testing.T) {
+	client := newClient("https://semantic.example.com", time.Second, false)
+	if client.http.CheckRedirect == nil {
+		t.Fatal("remote client has no redirect policy")
+	}
+	first, _ := http.NewRequest("POST", "https://semantic.example.com/tag", nil)
+	same, _ := http.NewRequest("POST", "https://semantic.example.com/tag", nil)
+	if err := client.http.CheckRedirect(same, []*http.Request{first}); err != nil {
+		t.Fatalf("same-origin redirect refused: %v", err)
+	}
+	cross, _ := http.NewRequest("POST", "https://elsewhere.example.net/tag", nil)
+	if err := client.http.CheckRedirect(cross, []*http.Request{first}); err == nil {
+		t.Fatal("cross-origin redirect was allowed")
+	}
+}
+
+// TestLoopbackClientIsProxyFree pins the loopback half of the policy: a
+// numeric loopback endpoint must not ride HTTP_PROXY (ProxyFromEnvironment
+// only exempts the literal hostname "localhost").
+func TestLoopbackClientIsProxyFree(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, 2*time.Second)
+	if _, err := c.Health(context.Background()); err != nil {
+		t.Fatalf("loopback request rode a proxy or failed: %v", err)
+	}
+}

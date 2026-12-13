@@ -374,3 +374,62 @@ func TestNewWithHealthCheck(t *testing.T) {
 		}
 	})
 }
+
+// TestXbergLoopbackClientRefusesRedirects pins the loopback isolation on the
+// xberg client: the default 127.0.0.1 endpoint must refuse to follow a
+// redirect to another host, so uploaded document bytes never leave the
+// origin the user configured.
+func TestXbergLoopbackClientRefusesRedirects(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("exfiltrated"))
+	}))
+	defer target.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/extract", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL)
+	if _, err := c.Extract(context.Background(), writeDoc(t, "a.pdf")); err == nil {
+		t.Fatal("expected the cross-host redirect to fail")
+	}
+}
+
+// TestXbergLoopbackClientIsProxyFree pins the proxy half of the loopback
+// isolation: a numeric loopback endpoint must not ride HTTP_PROXY.
+func TestXbergLoopbackClientIsProxyFree(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL)
+	resp, err := c.http.Get(srv.URL + "/formats")
+	if err != nil {
+		t.Fatalf("loopback request rode a proxy or failed: %v", err)
+	}
+	resp.Body.Close()
+}
+
+// TestXbergRemoteClientRedirectPolicy pins the remote side of the shared
+// policy: same-origin redirects followed, cross-origin refused.
+func TestXbergRemoteClientRedirectPolicy(t *testing.T) {
+	c, err := New(config.ExtractorConfig{XbergBaseURL: "https://xberg.example.com", Timeout: 0}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.http.CheckRedirect == nil {
+		t.Fatal("remote client has no redirect policy")
+	}
+	first, _ := http.NewRequest("POST", "https://xberg.example.com/extract", nil)
+	same, _ := http.NewRequest("POST", "https://xberg.example.com/extract", nil)
+	if err := c.http.CheckRedirect(same, []*http.Request{first}); err != nil {
+		t.Fatalf("same-origin redirect refused: %v", err)
+	}
+	cross, _ := http.NewRequest("POST", "https://other.example.net/extract", nil)
+	if err := c.http.CheckRedirect(cross, []*http.Request{first}); err == nil {
+		t.Fatal("cross-origin redirect was allowed")
+	}
+}
