@@ -53,6 +53,8 @@ func EmitQueries(resultsPath, outPath string) error {
 	if err != nil {
 		return fmt.Errorf("create queries file: %w", err)
 	}
+	// Deferred close covers the error paths; success closes explicitly so a
+	// flush-then-close failure is not silently reported as success.
 	defer f.Close()
 	w := bufio.NewWriter(f)
 	for _, qr := range queries {
@@ -71,5 +73,11 @@ func EmitQueries(resultsPath, outPath string) error {
 			return fmt.Errorf("write query: %w", err)
 		}
 	}
-	return w.Flush()
+	if err := w.Flush(); err != nil {
+		return fmt.Errorf("flush queries: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close queries file: %w", err)
+	}
+	return nil
 }
