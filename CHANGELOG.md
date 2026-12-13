@@ -57,7 +57,11 @@ All notable changes to `seek` are documented here. This follows
   provider job, bounding heap to one segment. Failure semantics mirror
   realtime: a deferred pass publishes its saved prefix even when a later
   segment fails, and unsaved chunks stay pending for retry. Text/image
-  split, pending accounting, and log lines are unchanged.
+  split, pending accounting, and log lines are unchanged. Follow-ups:
+  the `Using Batch API` banner now prints once per pass instead of once
+  per segment, and the keyset page size derives from the configured
+  `Chunk.MaxSize` so one in-flight page stays within roughly one
+  segment's byte budget (unchanged at the default chunk size).
 - **fix(indexer): propagate cancellation swallowed on a handler's last
   file**: per-file failures (skip check, extract, upsert) are recorded and
   the loop continues, with cancellation only detected at the top of the

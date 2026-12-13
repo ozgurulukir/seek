@@ -268,6 +268,9 @@ func TestBatchPassSegmentsPendingSet(t *testing.T) {
 	if len(remaining) != 0 {
 		t.Errorf("expected no pending chunks after segmented pass, got %d", len(remaining))
 	}
+	if got := strings.Count(log.buf.String(), "Using Batch API"); got != 1 {
+		t.Errorf("batch banner printed %d times over 4 segments, want exactly 1 (pass level)", got)
+	}
 }
 
 // TestBatchPassSegmentByteBound pins the byte side of the segment bound: a
@@ -359,6 +362,32 @@ func TestBatchPassSkipsImagesAndPreservesSplit(t *testing.T) {
 	}
 	if len(batch.calls) != callsBefore {
 		t.Errorf("images-only pass called provider %d times, want 0", len(batch.calls)-callsBefore)
+	}
+	if got := strings.Count(log2.buf.String(), "Using Batch API"); got != 0 {
+		t.Errorf("images-only pass printed the batch banner %d times, want 0 (no segment flushed)", got)
+	}
+}
+
+// TestPendingPageSize pins the page-size derivation: the default chunk
+// size keeps the batch-500 page, larger configured chunks shrink the page
+// so one in-flight page stays within roughly one segment's byte budget,
+// and a degenerate MaxSize falls back to the default page.
+func TestPendingPageSize(t *testing.T) {
+	cases := []struct {
+		maxSize int
+		want    int
+	}{
+		{0, batchPendingChunkPage},
+		{-1, batchPendingChunkPage},
+		{1000, batchPendingChunkPage},
+		{100 << 10, 81}, // 8 MiB / 100 KiB = 81.9 -> 81
+		{batchSegmentMaxBytes, 1},
+		{batchSegmentMaxBytes * 2, 1},
+	}
+	for _, tc := range cases {
+		if got := pendingPageSize(tc.maxSize); got != tc.want {
+			t.Errorf("pendingPageSize(%d) = %d, want %d", tc.maxSize, got, tc.want)
+		}
 	}
 }
 

@@ -136,8 +136,8 @@ type Pipeline struct {
 	indexer  *indexer.Indexer
 	provider embed.Provider
 	// pageSize is the keyset page size for streaming pending chunks into the
-	// realtime/VL passes (batchPendingChunkPage by default; tests shrink it
-	// to force page boundaries).
+	// embed passes (derived from Chunk.MaxSize by pendingPageSize; tests
+	// shrink it to force page boundaries).
 	pageSize int
 	// batchSegmentSize / batchSegmentBytes bound one async provider batch
 	// segment. The batch pass streams keyset pages and flushes a segment
@@ -149,8 +149,7 @@ type Pipeline struct {
 }
 
 // batchPendingChunkPage is the keyset page size for streaming pending chunks
-// into the realtime/VL embed passes, aligned with the store's batch-500
-// convention.
+// into the embed passes, aligned with the store's batch-500 convention.
 const batchPendingChunkPage = 500
 
 // Async-batch segment bounds. The count bound keeps one provider job's
@@ -158,16 +157,51 @@ const batchPendingChunkPage = 500
 // for realistic dimensions (2000 chunks × ≤4096 dims ≈ 100 MB of JSON); the
 // byte bound caps the upload payload for large-chunk configurations. A
 // single chunk larger than the byte bound still forms its own segment.
+//
+// Known residual (from #271): the count bound is dimension-blind, so an
+// extreme-dimension config (>~8000 dims, beyond any current model) can
+// still trip the 256 MiB download cap within one 2000-chunk segment. That
+// surfaces as a retryable provider error with the segment left pending —
+// no corruption — but every segment fails identically, so such a config
+// could never progress. Bounding by dimension would couple the pipeline
+// to the embed client's cap constant; revisit only if such configs appear.
 const (
 	batchSegmentMaxChunks = 2000
 	batchSegmentMaxBytes  = 8 << 20 // 8 MiB of chunk text per segment
 )
 
+// pendingPageSize derives the keyset page size from the configured chunk
+// size so one in-flight page stays within roughly one segment's byte
+// budget: peak pass memory is one segment plus one page, and the page is
+// fetched whole before per-chunk byte accumulation begins. At the default
+// Chunk.MaxSize (1000) the derivation leaves the page at
+// batchPendingChunkPage (~500 KB); a 100 KiB MaxSize shrinks it to 81
+// chunks (~8 MiB). MaxSize counts characters, so multi-byte text can
+// exceed the budget by the UTF-8 expansion factor, and chunks persisted
+// under a larger historical MaxSize are not bounded by the current value
+// — the residual is at most one oversized page held in memory.
+func pendingPageSize(maxChunkSize int) int {
+	if maxChunkSize <= 0 {
+		return batchPendingChunkPage
+	}
+	if byBytes := batchSegmentMaxBytes / maxChunkSize; byBytes < batchPendingChunkPage {
+		if byBytes < 1 {
+			return 1
+		}
+		return byBytes
+	}
+	return batchPendingChunkPage
+}
+
 func New(cfg *config.AppConfig, db *store.Store, idx *indexer.Indexer, provider embed.Provider) *Pipeline {
 	// Normalize typed-nil capabilities and default RealtimeEmbeddings so mode
 	// selection sees a consistent capability contract regardless of how the
 	// bundle was constructed.
-	return &Pipeline{cfg: cfg, db: db, indexer: idx, provider: provider.NormalizeCapabilities(), pageSize: batchPendingChunkPage, batchSegmentSize: batchSegmentMaxChunks, batchSegmentBytes: batchSegmentMaxBytes}
+	pageSize := batchPendingChunkPage
+	if cfg != nil {
+		pageSize = pendingPageSize(cfg.Config.Chunk.MaxSize)
+	}
+	return &Pipeline{cfg: cfg, db: db, indexer: idx, provider: provider.NormalizeCapabilities(), pageSize: pageSize, batchSegmentSize: batchSegmentMaxChunks, batchSegmentBytes: batchSegmentMaxBytes}
 }
 
 // Sync indexes one collection and, unless disabled, embeds only the chunks
@@ -441,9 +475,14 @@ func (p *Pipeline) streamBatchPendingChunks(ctx context.Context, opts Options, l
 	saved := 0
 	var segment []store.Chunk
 	segmentBytes := 0
+	announced := false
 	flush := func() error {
 		if len(segment) == 0 {
 			return nil
+		}
+		if !announced {
+			log.Printf("Using Batch API (async, 50%% cheaper)...\n")
+			announced = true
 		}
 		updated, err := embedBatchContext(ctx, sink, p.provider.Batch, segment, chunkTexts(segment), log)
 		if err != nil {
@@ -493,7 +532,7 @@ func (p *Pipeline) streamBatchPendingChunks(ctx context.Context, opts Options, l
 }
 
 // streamPendingChunks processes the realtime/VL pending set in keyset pages
-// of batchPendingChunkPage chunks so a large backlog never materializes with
+// of p.pageSize chunks so a large backlog never materializes with
 // full content in one slice. Each page saves through the pass's
 // embeddingSink; the vector index is refreshed once at the end by the
 // caller. textTotal/imageTotal come from the COUNT query that mirrors the
@@ -698,7 +737,6 @@ func embedBatchContext(ctx context.Context, sink embeddingSink, client embed.Bat
 	if client == nil {
 		return 0, fmt.Errorf("batch embedding client is unavailable")
 	}
-	log.Printf("Using Batch API (async, 50%% cheaper)...\n")
 	var embeddings [][]float32
 	progress := func(status string, elapsed time.Duration) {
 		log.Printf("\r  [%s] %s", elapsed.Round(time.Second), status)
