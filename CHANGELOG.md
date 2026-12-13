@@ -5,6 +5,17 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(store): embedding-space backup streams to a spool file instead of
+  heap**: `collection reindex --allow-vector-space-change` snapshotted the
+  entire index — every document with its FTS text, every chunk with plain
+  and compressed content plus the embedding blob — into memory and held it
+  for the whole reindex, so a large corpus peaked at roughly the database
+  size in RSS. The snapshot now streams to a private temporary file next to
+  the database (removed on success via discard, consumed by a restore,
+  swept on the next open after a crash — owner-only from creation and
+  skipped while its owning process is alive), bounding backup memory to
+  one scan page; restore replays the snapshot inside the same single
+  transaction as before.
 - **fix(httpx): keep provider redirects same-origin**: provider payloads
   (document text, images, uploaded files) are private, but the embedding,
   VL, rerank, OCR, semantic, and xberg clients followed redirects

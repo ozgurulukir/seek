@@ -15,7 +15,11 @@ import (
 )
 
 type Store struct {
-	db                 *sql.DB
+	db     *sql.DB
+	dbPath string
+	// ownedSpools names the live spool files this process created; Open
+	// must never sweep them out from under a concurrent backup/restore.
+	ownedSpools        *spoolRegistry
 	repositories       storeRepositories
 	compressionEnabled bool
 	compressionLevel   int
@@ -61,6 +65,10 @@ func Open(dbPath string) (*Store, error) {
 	if strings.ContainsRune(dbPath, '?') {
 		return nil, fmt.Errorf("invalid db path %q: must not contain '?'", dbPath)
 	}
+	// A crashed reindex leaves its embedding-backup spool behind; the backup
+	// is process-local by design, so leftovers are dead weight — sweep them.
+	// Only spools no live process owns are removed (see spoolRegistry).
+	sweepEmbeddingSpools(dbPath, defaultSpoolRegistry)
 	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_foreign_keys=on&_busy_timeout=5000")
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
@@ -72,7 +80,7 @@ func Open(dbPath string) (*Store, error) {
 	db.SetMaxOpenConns(maxSQLiteConns)
 	db.SetMaxIdleConns(maxSQLiteConns)
 	fastFields := NewFastFieldStore(db)
-	s := &Store{db: db, repositories: newStoreRepositories(db, fastFields)}
+	s := &Store{db: db, dbPath: dbPath, repositories: newStoreRepositories(db, fastFields)}
 	if err := s.migrate(); err != nil {
 		return nil, fmt.Errorf("migrate: %w", errors.Join(err, db.Close()))
 	}
@@ -85,6 +93,7 @@ func (s *Store) Close() error {
 		if err := s.FlushVectorIndex(context.Background()); err != nil {
 			errs = append(errs, err)
 		}
+		defaultSpoolRegistry.releaseOwned(s.ownedSpools)
 		if s.db != nil {
 			if err := s.db.Close(); err != nil {
 				errs = append(errs, fmt.Errorf("close database: %w", err))

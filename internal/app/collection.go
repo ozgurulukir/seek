@@ -255,6 +255,9 @@ func (s *CollectionService) reindexCollections(ctx context.Context, cols []store
 			if err != nil {
 				return nil, fmt.Errorf("backup embedding space: %w", err)
 			}
+			// The snapshot streams to a spool file; a successful reindex
+			// drops it, failure paths consume it in the restore. Idempotent.
+			defer backup.Discard()
 		}
 	}
 
