@@ -3,7 +3,6 @@ package store
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -124,41 +123,19 @@ func spoolOwnerPID(name string) (int, bool) {
 	return pid, true
 }
 
-// hasProcessLivenessProbe reports whether processAlive can distinguish a
-// dead pid from a live foreign one. POSIX signal-0 can; Windows has no
-// portable equivalent, so pid-tagged spools are conservatively retained
-// there (never swept by pid) rather than risking a live backup. Tests use
-// this to assert the dead-pid sweep only where the probe exists, and
-// assert conservative retention where it does not.
-func hasProcessLivenessProbe() bool {
-	return runtime.GOOS != "windows"
-}
-
-// processAlive reports pid liveness without signalling it: on POSIX a
-// signal-0 probe distinguishes alive (nil or EPERM — the process exists
-// but is owned by someone else) from gone (ESRCH); on Windows there is no
-// portable probe, so every pid is treated as alive and stale spools are
-// left for explicit cleanup rather than risking a live backup. A reused
-// pid is indistinguishable from the original owner on both platforms;
-// the consequence is bounded (a leftover file survives one more Open),
-// never deletion of a live backup.
+// processAlive reports pid liveness via the platform probe
+// (probeProcessAlive in the _unix/_windows files): POSIX signal-0
+// distinguishes alive (nil or EPERM — the process exists but is owned by
+// someone else) from gone (ESRCH); Windows OpenProcess +
+// GetExitCodeProcess distinguishes them likewise. Both probes fail safe:
+// any doubt means alive, so stale spools are left for explicit cleanup
+// rather than risking a live backup. A reused pid is indistinguishable
+// from the original owner on both platforms; the consequence is bounded
+// (a leftover file survives one more Open), never deletion of a live
+// backup.
 func processAlive(pid int) bool {
 	if pid == os.Getpid() {
 		return true
 	}
-	if runtime.GOOS == "windows" {
-		return true
-	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	// Signal 0 is the existence probe; on Unix FindProcess always
-	// succeeds, so the error carries the verdict.
-	err = proc.Signal(syscallSignalZero)
-	if err == nil {
-		return true
-	}
-	// EPERM means the process exists under another uid.
-	return !isProcessGone(err)
+	return probeProcessAlive(pid)
 }

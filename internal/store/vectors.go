@@ -36,6 +36,13 @@ type pendingEmbedding struct {
 // little-endian uint64 followed by the raw blob, empty blobs included — so
 // the stamp a full sync captures while draining and the standalone
 // recomputation in vectorGenerationContext can never drift apart.
+//
+// Changing this byte stream changes every generation stamp: bump the HNSW
+// vector manifest version (vector_index.go, hnswIndex.Save/Load — currently
+// the literal 3, there is no constant) in the same change, so graphs
+// persisted under the old stream are rejected at load and rebuilt
+// deliberately (the v2→v3 precedent) instead of being reconciled against
+// a generation they were never built under.
 func feedGenerationHash(h hash.Hash, chunkID int64, blob []byte) {
 	var idBuf [8]byte
 	binary.LittleEndian.PutUint64(idBuf[:], uint64(chunkID))
