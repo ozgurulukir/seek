@@ -21,15 +21,8 @@ func (idx *Indexer) syncDocuments(run *syncRun, col *store.Collection) error {
 	for _, f := range files {
 		diskPaths[f.Path] = true
 	}
-	if len(scanIssues) == 0 {
-		if _, err := idx.safeCleanupOrphans(run, col, diskPaths, "documents"); err != nil {
-			return fmt.Errorf("cleanup documents: %w", err)
-		}
-	} else {
-		for _, issue := range scanIssues {
-			run.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
-			run.recordFailure(issue.Path, "scan", issue.Err)
-		}
+	if err := idx.cleanupOrphansAfterScan(run, col, scanIssues, diskPaths, "documents"); err != nil {
+		return err
 	}
 
 	ext, err := idx.extractorFor(col)

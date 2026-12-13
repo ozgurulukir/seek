@@ -14,6 +14,9 @@ import (
 
 // --- Chunks ---
 
+// DeleteChunksForDocument deletes a document's chunks but keeps the document
+// row. It is a test fixture helper; production chunk deletion goes through
+// DeleteDocumentContext and the replace path in index_writer.go.
 func (s *Store) DeleteChunksForDocument(docID int64) error {
 	if err := s.purgeVectorEntries(context.Background(), s.db, `SELECT id FROM chunks WHERE document_id = ? AND embedding IS NOT NULL`, docID); err != nil {
 		return fmt.Errorf("purge vector entries: %w", err)

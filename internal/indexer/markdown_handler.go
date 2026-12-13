@@ -1,8 +1,6 @@
 package indexer
 
 import (
-	"fmt"
-
 	"github.com/ozgurulukir/seek/internal/chunk"
 	"github.com/ozgurulukir/seek/internal/source"
 	"github.com/ozgurulukir/seek/internal/store"
@@ -18,15 +16,8 @@ func (idx *Indexer) syncMarkdown(run *syncRun, col *store.Collection) error {
 	for _, f := range files {
 		diskPaths[f.Path] = true
 	}
-	if len(scanIssues) == 0 {
-		if _, err := idx.safeCleanupOrphans(run, col, diskPaths, "documents"); err != nil {
-			return fmt.Errorf("cleanup markdown documents: %w", err)
-		}
-	} else {
-		for _, issue := range scanIssues {
-			run.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
-			run.recordFailure(issue.Path, "scan", issue.Err)
-		}
+	if err := idx.cleanupOrphansAfterScan(run, col, scanIssues, diskPaths, "documents"); err != nil {
+		return err
 	}
 
 	var indexed, skipped, failed int

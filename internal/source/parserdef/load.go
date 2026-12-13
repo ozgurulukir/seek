@@ -2,7 +2,9 @@ package parserdef
 
 import (
 	"embed"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,6 +24,35 @@ func parserOverrideDir() string {
 	return filepath.Join(home, ".config", "seek", "parsers")
 }
 
+// isAbsentOverride reports whether err means "no override file/dir here".
+// On Windows this cannot be told from the error alone: a missing file and
+// a plain file where a directory is expected both surface as
+// ERROR_PATH_NOT_FOUND, which Go maps onto both fs.ErrNotExist and
+// syscall.ENOTDIR. Existence is therefore checked on disk: only a path
+// that is actually there counts as present-but-unreadable.
+func isAbsentOverride(path string, err error) bool {
+	if !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	// The path exists (e.g. a plain file where a directory is expected):
+	// present-but-unreadable, not absent.
+	if _, statErr := os.Stat(path); statErr == nil {
+		return false
+	}
+	return true
+}
+
+// warnOverrideUnreadable surfaces override files that exist but cannot be
+// read: silently falling back to the embedded schema (or skipping the
+// override) would hide a real configuration problem behind a working-looking
+// sync. ENOENT stays silent — absence is the normal no-override case.
+func warnOverrideUnreadable(path string, err error, action string) {
+	if isAbsentOverride(path, err) {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "WARN: parser override %s unreadable, %s: %v\n", path, action, err)
+}
+
 // Load reads a parser definition by name. It first checks the user override
 // directory (~/.config/seek/parsers/<name>.yaml), then falls back to the
 // embedded defaults. A user file completely overrides the embedded one (no merge).
@@ -33,16 +64,18 @@ func Load(name string) (*ParserDef, error) {
 
 	// 1. User override (if present, it wins).
 	overridePath := filepath.Join(parserOverrideDir(), name+".yaml")
-	if data, err := os.ReadFile(overridePath); err == nil {
+	data, err := os.ReadFile(overridePath)
+	if err == nil {
 		def, err := parseSchema(data, overridePath)
 		if err != nil {
 			return nil, err
 		}
 		return def, nil
 	}
+	warnOverrideUnreadable(overridePath, err, "using embedded schema")
 
 	// 2. Embedded default.
-	data, err := embeddedSchemas.ReadFile("parsers/" + name + ".yaml")
+	data, err = embeddedSchemas.ReadFile("parsers/" + name + ".yaml")
 	if err != nil {
 		return nil, fmt.Errorf("parser schema %q not found (neither embedded nor in %s): %w",
 			name, parserOverrideDir(), err)
@@ -130,7 +163,8 @@ func processEmbedded(overrideDir string, entries []os.DirEntry, result *[]Loaded
 func loadEmbeddedOrOverride(overrideDir string, entry os.DirEntry, schemaName string) (LoadedDef, bool) {
 	// If a user override exists, it completely wins (consistent with Load).
 	overridePath := filepath.Join(overrideDir, schemaName+".yaml")
-	if overrideData, oErr := os.ReadFile(overridePath); oErr == nil {
+	overrideData, oErr := os.ReadFile(overridePath)
+	if oErr == nil {
 		def, err := parseSchema(overrideData, overridePath)
 		loaded := LoadedDef{
 			Name:     schemaName,
@@ -143,6 +177,7 @@ func loadEmbeddedOrOverride(overrideDir string, entry os.DirEntry, schemaName st
 		}
 		return loaded, true
 	}
+	warnOverrideUnreadable(overridePath, oErr, "using embedded schema")
 
 	// No override — use the embedded version.
 	data, err := embeddedSchemas.ReadFile("parsers/" + entry.Name())
@@ -165,6 +200,11 @@ func loadEmbeddedOrOverride(overrideDir string, entry os.DirEntry, schemaName st
 func processUserOverrides(overrideDir string, result *[]LoadedDef, seen map[string]bool, mu *sync.Mutex) {
 	overrideEntries, err := os.ReadDir(overrideDir)
 	if err != nil {
+		// A missing override dir is the normal no-overrides case; anything
+		// else silently hiding every user override is worth a WARN.
+		if !isAbsentOverride(overrideDir, err) {
+			fmt.Fprintf(os.Stderr, "WARN: parser override dir %s unreadable, skipping user overrides: %v\n", overrideDir, err)
+		}
 		return
 	}
 
@@ -184,11 +224,13 @@ func processUserOverrides(overrideDir string, result *[]LoadedDef, seen map[stri
 		go func(entry os.DirEntry, schemaName string) {
 			defer wg.Done()
 
-			data, err := os.ReadFile(filepath.Join(overrideDir, entry.Name()))
+			overridePath := filepath.Join(overrideDir, entry.Name())
+			data, err := os.ReadFile(overridePath)
 			if err != nil {
+				warnOverrideUnreadable(overridePath, err, "skipping")
 				return
 			}
-			def, err := parseSchema(data, filepath.Join(overrideDir, entry.Name()))
+			def, err := parseSchema(data, overridePath)
 			loaded := LoadedDef{
 				Name:     schemaName,
 				Embedded: false,
