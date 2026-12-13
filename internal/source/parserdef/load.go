@@ -172,8 +172,9 @@ func processEmbedded(overrideDir string, entries []os.DirEntry, shadowed bool, r
 func loadEmbeddedOrOverride(overrideDir string, entry os.DirEntry, schemaName string, shadowed bool) (LoadedDef, bool) {
 	// If a user override exists, it completely wins (consistent with Load).
 	// When the override dir is shadowed by a plain file every read fails
-	// with the same cause, already warned once by processUserOverrides —
-	// skip the read and its duplicate WARN.
+	// with the same cause, warned once for the dir by
+	// processUserOverrides (which runs after this in listFrom) — skip
+	// the read and its duplicate WARN.
 	if !shadowed {
 		overridePath := filepath.Join(overrideDir, schemaName+".yaml")
 		overrideData, oErr := os.ReadFile(overridePath)
