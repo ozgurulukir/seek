@@ -29,11 +29,22 @@ func TestRemoteClientsKeepDefaultHTTPBehavior(t *testing.T) {
 		newRerankClient("https://example.com", "key", "model", false).http,
 	}
 	for _, client := range clients {
-		if client.CheckRedirect != nil {
-			t.Fatal("remote client unexpectedly rejects redirects")
-		}
 		if client.Transport != nil {
 			t.Fatal("remote client unexpectedly overrides the default transport")
+		}
+		// Redirects stay within the request's own origin: a 307/308 must not
+		// re-send an embedding payload to a different host.
+		if client.CheckRedirect == nil {
+			t.Fatal("remote client has no redirect policy")
+		}
+		first, _ := http.NewRequest("POST", "https://example.com/v1/embeddings", nil)
+		same, _ := http.NewRequest("POST", "https://example.com/v1/embeddings", nil)
+		if err := client.CheckRedirect(same, []*http.Request{first}); err != nil {
+			t.Fatalf("same-origin redirect refused: %v", err)
+		}
+		cross, _ := http.NewRequest("POST", "https://other.example.net/v1/embeddings", nil)
+		if err := client.CheckRedirect(cross, []*http.Request{first}); err == nil {
+			t.Fatal("cross-origin redirect was allowed")
 		}
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ozgurulukir/seek/internal/config"
+	"github.com/ozgurulukir/seek/internal/httpx"
 )
 
 // MaxTagsHardLimit mirrors the service-side cap; requests above it are
@@ -125,24 +126,10 @@ func newClient(baseURL string, timeout time.Duration, offline bool) *Client {
 	if timeout <= 0 {
 		timeout = config.DefaultSemanticTimeout
 	}
-	httpClient := &http.Client{
-		// Local endpoints must not be able to redirect requests to an
-		// external host.
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-		Timeout: timeout,
-	}
-	if offline {
-		transport, ok := http.DefaultTransport.(*http.Transport)
-		if ok {
-			transport = transport.Clone()
-		} else {
-			transport = &http.Transport{}
-		}
-		transport.Proxy = nil
-		httpClient.Transport = transport
-	}
+	// Shared policy: offline and numeric-loopback endpoints are proxy-free
+	// and refuse redirects; remote endpoints may redirect only within their
+	// own origin (the corpus text in a /tag request stays on its host).
+	httpClient := httpx.NewClient(timeout, offline || config.IsNumericLoopbackURL(baseURL))
 	return &Client{
 		baseURL: baseURL,
 		http:    httpClient,

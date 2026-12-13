@@ -33,7 +33,7 @@ go test -tags "fts5 sqlite_fts5" ./...
 ## Architecture and layering
 
 ```
-root (main.go) ──> cmd ──> internal/{agenthooks,app,bench,buildinfo,chunk,config,embed,extractor,indexer,jsonl,pipeline,search,semantic,source,store}
+root (main.go) ──> cmd ──> internal/{agenthooks,app,bench,buildinfo,chunk,config,embed,extractor,httpx,indexer,jsonl,pipeline,search,semantic,source,store}
 ```
 
 - **Layering guard (`layering_test.go`):** `cmd/` orchestrates; `internal/` must never import `cmd/` or `root`; `internal/store` must never import `internal/embed` (provider-kind detection lives in `internal/config`); `third_party/renameio` stays a leaf; no import cycles anywhere (including in-package `TestImports`).

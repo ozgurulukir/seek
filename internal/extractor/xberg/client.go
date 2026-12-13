@@ -16,6 +16,7 @@ import (
 
 	"github.com/ozgurulukir/seek/internal/config"
 	"github.com/ozgurulukir/seek/internal/extractor"
+	"github.com/ozgurulukir/seek/internal/httpx"
 )
 
 // maxExtractResponseBytes caps how much of an extraction response is
@@ -66,9 +67,13 @@ func New(cfg config.ExtractorConfig, cacheDir string) (*Client, error) {
 	return &Client{
 		baseURL:      baseURL,
 		outputFormat: outputFormat,
-		http:         &http.Client{Timeout: timeout},
-		cacheDir:     cacheDir,
-		formats:      make(map[string]bool),
+		// Shared policy: a numeric-loopback endpoint (the default) is
+		// proxy-free and refuses redirects; a remote endpoint may redirect
+		// only within its own origin, so uploaded document bytes never
+		// re-send to a different host.
+		http:     httpx.NewClient(timeout, config.IsNumericLoopbackURL(baseURL)),
+		cacheDir: cacheDir,
+		formats:  make(map[string]bool),
 	}, nil
 }
 
