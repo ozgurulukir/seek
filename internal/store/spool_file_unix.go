@@ -12,6 +12,23 @@ import (
 // syscallSignalZero is the POSIX existence probe signal.
 const syscallSignalZero = syscall.Signal(0)
 
+// probeProcessAlive reports pid liveness with a signal-0 probe: alive
+// (nil or EPERM — the process exists but is owned by someone else) vs
+// gone (ESRCH). On Unix FindProcess always succeeds, so the Signal error
+// carries the verdict.
+func probeProcessAlive(pid int) bool {
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	err = proc.Signal(syscallSignalZero)
+	if err == nil {
+		return true
+	}
+	// EPERM means the process exists under another uid.
+	return !isProcessGone(err)
+}
+
 // isProcessGone reports whether a signal-0 error means ESRCH (no such
 // process). Any other error (EPERM for a foreign-owned process) means
 // the process exists.

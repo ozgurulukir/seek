@@ -15,7 +15,11 @@ All notable changes to `seek` are documented here. This follows
   swept on the next open after a crash — owner-only from creation and
   skipped while its owning process is alive), bounding backup memory to
   one scan page; restore replays the snapshot inside the same single
-  transaction as before.
+  transaction as before. On Windows the crash-leftover sweep now also
+  reclaims spools whose owning pid is dead (via an `OpenProcess` +
+  `GetExitCodeProcess` liveness probe that fails safe toward alive on
+  any error) instead of retaining every pid-tagged spool until manual
+  cleanup.
 - **fix(httpx): keep provider redirects same-origin**: provider payloads
   (document text, images, uploaded files) are private, but the embedding,
   VL, rerank, OCR, semantic, and xberg clients followed redirects

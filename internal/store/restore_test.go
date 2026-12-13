@@ -91,6 +91,50 @@ func TestRestoreEmbeddingSpaceRollsBackOnChunkFailure(t *testing.T) {
 	}
 }
 
+// TestRestoreFailureLeavesGenerationUnproven pins the provenance side of
+// a failed restore: RestoreEmbeddingSpace invalidates the generation
+// before replaying, so a restore that fails mid-replay (FK violation
+// here) must leave the graph uncertified rather than still claiming the
+// pre-restore DB state.
+func TestRestoreFailureLeavesGenerationUnproven(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if err := s.ClaimEmbeddingProfile(ctx, testProfile("model-a", 3)); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	insertVecDoc(t, s, "doc", [][]float32{{0.1, 0.2, 0.3}})
+	idx := generationTestIndex(t, s)
+	if _, err := s.syncVectorIndexFullContext(ctx); err != nil {
+		t.Fatalf("full sync: %v", err)
+	}
+	if idx.ManifestGeneration() == "" {
+		t.Fatal("precondition: generation proven after full sync")
+	}
+	var docID int64
+	if err := s.db.QueryRow(`SELECT id FROM documents LIMIT 1`).Scan(&docID); err != nil {
+		t.Fatalf("document id: %v", err)
+	}
+	backup, err := s.BackupEmbeddingSpace(ctx)
+	if err != nil {
+		t.Fatalf("BackupEmbeddingSpace: %v", err)
+	}
+	f, err := os.OpenFile(backup.spoolPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatalf("open spool: %v", err)
+	}
+	if err := gob.NewEncoder(f).Encode(spoolRecord{Kind: spoolKindChunk, Chunk: embeddingChunkBackup{DocumentID: docID + 100, Seq: 0}}); err != nil {
+		t.Fatalf("append corrupt record: %v", err)
+	}
+	f.Close()
+
+	if err := s.RestoreEmbeddingSpace(ctx, backup); err == nil {
+		t.Fatal("RestoreEmbeddingSpace succeeded with an FK-violating backup")
+	}
+	if got := idx.ManifestGeneration(); got != "" {
+		t.Errorf("generation after failed restore = %q, want unproven", got)
+	}
+}
+
 // TestRestoreEmbeddingSpaceAbsFTSRowStaysAbsent pins the FTS tri-state: a
 // document snapshot without an FTS row must round-trip absent, not be
 // resynthesized (rebuildFTSFromDocuments is lossy and cannot replace the
@@ -352,13 +396,11 @@ func TestBackupSpoolIsPrivateAndPidTagged(t *testing.T) {
 
 // TestOpenSweepKeepsLiveSpoolAndRemovesDead pins the concurrent-Open
 // contract: a second Open of the same database must not delete the first
-// store's live backup spool (in-process registry). Where a pid-liveness
-// probe exists (POSIX signal-0), a spool whose embedded pid is dead is
-// swept; on Windows there is no portable probe, so pid-tagged spools are
-// conservatively retained — the fail-safe direction is never deleting a
-// possibly-live backup — and this test asserts that retention instead
-// (see hasProcessLivenessProbe). A same-prefix directory is never
-// removed on any platform.
+// store's live backup spool (in-process registry), while a spool whose
+// embedded pid is dead is swept. Both platforms probe pid liveness
+// (POSIX signal-0; Windows OpenProcess + GetExitCodeProcess — see
+// processAlive), failing safe toward alive on any doubt. A same-prefix
+// directory is never removed on any platform.
 func TestOpenSweepKeepsLiveSpoolAndRemovesDead(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "sweep.db")
@@ -396,18 +438,8 @@ func TestOpenSweepKeepsLiveSpoolAndRemovesDead(t *testing.T) {
 	if _, err := os.Stat(backup.spoolPath); err != nil {
 		t.Fatalf("concurrent Open deleted the live spool: %v", err)
 	}
-	if hasProcessLivenessProbe() {
-		if _, err := os.Stat(dead); !os.IsNotExist(err) {
-			t.Fatalf("dead-pid spool survived the sweep: %v", err)
-		}
-	} else {
-		// No liveness probe (Windows): a pid-tagged spool must be
-		// retained, never swept on a guess. Clean it up explicitly so
-		// the temp dir does not leak it.
-		if _, err := os.Stat(dead); err != nil {
-			t.Fatalf("pid-tagged spool must be retained without a liveness probe: %v", err)
-		}
-		os.Remove(dead)
+	if _, err := os.Stat(dead); !os.IsNotExist(err) {
+		t.Fatalf("dead-pid spool survived the sweep: %v", err)
 	}
 	if _, err := os.Stat(dirSpool); err != nil {
 		t.Fatalf("sweep removed a same-prefix directory: %v", err)
@@ -415,6 +447,21 @@ func TestOpenSweepKeepsLiveSpoolAndRemovesDead(t *testing.T) {
 	// The live backup still restores cleanly after the concurrent open.
 	if err := s1.RestoreEmbeddingSpace(ctx, backup); err != nil {
 		t.Fatalf("restore after concurrent Open: %v", err)
+	}
+}
+
+// TestProcessAliveDistinguishesSelfFromDeadPID pins the liveness probe
+// behind the spool sweep on both platforms: this process is alive, a
+// pid far beyond any real process table is gone.
+func TestProcessAliveDistinguishesSelfFromDeadPID(t *testing.T) {
+	if !processAlive(os.Getpid()) {
+		t.Fatal("own pid must report alive")
+	}
+	if processAlive(999999999) {
+		t.Fatal("dead pid 999999999 must report gone")
+	}
+	if spoolOwnerAlive("db.db" + spoolSuffix + "999999999-dead") {
+		t.Fatal("spool with a dead owner pid must report gone")
 	}
 }
 

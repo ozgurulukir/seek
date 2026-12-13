@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -400,6 +402,51 @@ func TestHNSWIndexRejectsManifestDimensionMismatch(t *testing.T) {
 	}
 }
 
+// TestHNSWIndexRejectsV2Manifest pins the explicit v2->v3 upgrade path: a
+// pre-provenance (v2) manifest is rejected at load even when every other
+// field matches, forcing the one-time rebuild that re-proves generation.
+func TestHNSWIndexRejectsV2Manifest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vectors.hnsw")
+	idx, err := newHNSWIndex(3, 16, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.Add(1, []float32{1, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	metaPath := path + ".meta.json"
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest vectorManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Version != 3 {
+		t.Fatalf("saved manifest version = %d, want 3", manifest.Version)
+	}
+	manifest.Version = 2
+	raw, err = json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := newHNSWIndex(3, 16, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = fresh.Load(path)
+	if err == nil || !strings.Contains(err.Error(), "manifest mismatch") || !strings.Contains(err.Error(), "version=2") {
+		t.Fatalf("load error = %v, want manifest mismatch naming version=2", err)
+	}
+}
+
 func TestLinearIndex_Add(t *testing.T) {
 	idx := newLinearIndex(3)
 
@@ -669,6 +716,66 @@ func TestCancelledFullSyncLeavesGenerationAndGraph(t *testing.T) {
 	}
 	if idx.Len() != 1 {
 		t.Errorf("graph len after cancelled sync = %d, want 1 (candidate discarded)", idx.Len())
+	}
+}
+
+// cancelAfterCallsContext cancels the parent once Err has been called
+// more than limit times, landing the cancellation deterministically
+// inside a scan instead of racing a goroutine against it.
+type cancelAfterCallsContext struct {
+	context.Context
+	cancel context.CancelFunc
+	limit  int
+	calls  int
+}
+
+func (c *cancelAfterCallsContext) Err() error {
+	c.calls++
+	if c.calls > c.limit {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+// TestMidScanCancelledFullSyncLeavesGenerationAndGraph extends the
+// pre-cancelled pin: with >500 embedded rows the candidate is partially
+// built (adds happened) when cancellation lands, and must still be
+// discarded whole — the live graph and its generation are unchanged.
+func TestMidScanCancelledFullSyncLeavesGenerationAndGraph(t *testing.T) {
+	s := newTestStore(t)
+	insertVecDoc(t, s, "doc", [][]float32{{1, 0, 0}})
+	idx := generationTestIndex(t, s)
+	ctx := context.Background()
+	if _, err := s.syncVectorIndexFullContext(ctx); err != nil {
+		t.Fatalf("full sync: %v", err)
+	}
+	if idx.Len() != 1 {
+		t.Fatalf("precondition: graph len = %d, want 1", idx.Len())
+	}
+	embs := make([][]float32, 501)
+	for i := range embs {
+		embs[i] = []float32{1, 0, 0}
+	}
+	insertVecDoc(t, s, "big", embs)
+	before := idx.ManifestGeneration()
+
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// The scan checks Err once per batch plus once per Add (500/batch),
+	// so a limit of 50 lands well inside the first batch's adds.
+	limited := &cancelAfterCallsContext{Context: cancelCtx, cancel: cancel, limit: 50}
+	added, err := s.syncVectorIndexFullContext(limited)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-scan cancelled sync err = %v, want context.Canceled", err)
+	}
+	if added == 0 || added >= 502 {
+		t.Errorf("candidate adds before cancel = %d, want a partial build (0 < added < 502)", added)
+	}
+	if got := idx.ManifestGeneration(); got != before {
+		t.Errorf("generation after mid-scan cancel = %q, want unchanged %q", got, before)
+	}
+	if idx.Len() != 1 {
+		t.Errorf("graph len after mid-scan cancel = %d, want 1 (partial candidate discarded)", idx.Len())
 	}
 }
 
