@@ -124,6 +124,16 @@ func spoolOwnerPID(name string) (int, bool) {
 	return pid, true
 }
 
+// hasProcessLivenessProbe reports whether processAlive can distinguish a
+// dead pid from a live foreign one. POSIX signal-0 can; Windows has no
+// portable equivalent, so pid-tagged spools are conservatively retained
+// there (never swept by pid) rather than risking a live backup. Tests use
+// this to assert the dead-pid sweep only where the probe exists, and
+// assert conservative retention where it does not.
+func hasProcessLivenessProbe() bool {
+	return runtime.GOOS != "windows"
+}
+
 // processAlive reports pid liveness without signalling it: on POSIX a
 // signal-0 probe distinguishes alive (nil or EPERM — the process exists
 // but is owned by someone else) from gone (ESRCH); on Windows there is no

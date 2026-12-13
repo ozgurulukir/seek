@@ -336,6 +336,9 @@ func TestBackupSpoolIsPrivateAndPidTagged(t *testing.T) {
 	if !strings.Contains(backup.spoolPath, spoolSuffix+strconv.Itoa(os.Getpid())+"-") {
 		t.Fatalf("spool path %q does not carry this pid", backup.spoolPath)
 	}
+	// POSIX perm bits are meaningless on Windows (ACLs instead), so the
+	// 0600 assertion is POSIX-only; the pid tagging above holds everywhere
+	// and is the sweep-safety property Windows CI must still see.
 	if runtime.GOOS != "windows" {
 		info, err := os.Stat(backup.spoolPath)
 		if err != nil {
@@ -349,9 +352,13 @@ func TestBackupSpoolIsPrivateAndPidTagged(t *testing.T) {
 
 // TestOpenSweepKeepsLiveSpoolAndRemovesDead pins the concurrent-Open
 // contract: a second Open of the same database must not delete the first
-// store's live backup spool (in-process registry), and a spool whose
-// embedded pid is dead is still swept. A same-prefix directory is never
-// removed.
+// store's live backup spool (in-process registry). Where a pid-liveness
+// probe exists (POSIX signal-0), a spool whose embedded pid is dead is
+// swept; on Windows there is no portable probe, so pid-tagged spools are
+// conservatively retained — the fail-safe direction is never deleting a
+// possibly-live backup — and this test asserts that retention instead
+// (see hasProcessLivenessProbe). A same-prefix directory is never
+// removed on any platform.
 func TestOpenSweepKeepsLiveSpoolAndRemovesDead(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "sweep.db")
@@ -389,8 +396,18 @@ func TestOpenSweepKeepsLiveSpoolAndRemovesDead(t *testing.T) {
 	if _, err := os.Stat(backup.spoolPath); err != nil {
 		t.Fatalf("concurrent Open deleted the live spool: %v", err)
 	}
-	if _, err := os.Stat(dead); !os.IsNotExist(err) {
-		t.Fatalf("dead-pid spool survived the sweep: %v", err)
+	if hasProcessLivenessProbe() {
+		if _, err := os.Stat(dead); !os.IsNotExist(err) {
+			t.Fatalf("dead-pid spool survived the sweep: %v", err)
+		}
+	} else {
+		// No liveness probe (Windows): a pid-tagged spool must be
+		// retained, never swept on a guess. Clean it up explicitly so
+		// the temp dir does not leak it.
+		if _, err := os.Stat(dead); err != nil {
+			t.Fatalf("pid-tagged spool must be retained without a liveness probe: %v", err)
+		}
+		os.Remove(dead)
 	}
 	if _, err := os.Stat(dirSpool); err != nil {
 		t.Fatalf("sweep removed a same-prefix directory: %v", err)
@@ -435,7 +452,11 @@ func TestRestoreMissingSpoolErrorsWithoutClearing(t *testing.T) {
 // TestRestoreTruncatedSpoolRollsBack pins the partial-spool path: a
 // truncated gob stream (crash mid-write is prevented by the backup
 // failing first, but external truncation must still roll back) errors
-// and leaves the store unchanged.
+// and leaves the store unchanged. The truncation point is platform-
+// independent within this test corpus: the half-way cut lands inside a
+// record on every platform (the gob stream has no platform-dependent
+// framing), so decode fails and the transaction rolls back; the sqlite3
+// blob round-trip is byte-exact on both POSIX and Windows.
 func TestRestoreTruncatedSpoolRollsBack(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
