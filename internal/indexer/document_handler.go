@@ -35,7 +35,11 @@ func (idx *Indexer) syncDocuments(run *syncRun, col *store.Collection) error {
 		if err := run.ctx.Err(); err != nil {
 			return err
 		}
-		switch status := idx.syncDocumentFile(run, col, f, ext); status {
+		status, err := idx.syncDocumentFile(run, col, f, ext)
+		if err != nil {
+			return err
+		}
+		switch status {
 		case docStatusSkipped:
 			skipped++
 		case docStatusUnsupported:
@@ -68,25 +72,35 @@ const (
 	docStatusFailed
 )
 
-func (idx *Indexer) syncDocumentFile(run *syncRun, col *store.Collection, f source.DocumentFile, ext extractor.Extractor) docSyncStatus {
+// syncDocumentFile indexes one document and reports its outcome. A
+// non-nil error means the run context was cancelled during a per-file
+// operation: the caller aborts the pass with it instead of recording a
+// spurious per-file failure for a file that was never really attempted.
+func (idx *Indexer) syncDocumentFile(run *syncRun, col *store.Collection, f source.DocumentFile, ext extractor.Extractor) (docSyncStatus, error) {
 	_, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 	if err != nil {
+		if ctxErr := run.ctx.Err(); ctxErr != nil {
+			return docStatusFailed, ctxErr
+		}
 		run.failFile(f.Path, "persistence", "skip check", err)
-		return docStatusFailed
+		return docStatusFailed, nil
 	}
 	if unchanged {
-		return docStatusSkipped
+		return docStatusSkipped, nil
 	}
 	if !ext.Supports(f.Path) {
 		run.addSyncFailure(f.Path, "unsupported", "extractor does not support file")
-		return docStatusUnsupported
+		return docStatusUnsupported, nil
 	}
 
 	res, err := ext.Extract(run.ctx, f.Path)
 	if err != nil {
+		if ctxErr := run.ctx.Err(); ctxErr != nil {
+			return docStatusFailed, ctxErr
+		}
 		run.warnf("  WARN: extract %s: %v\n", f.Path, err)
 		run.recordFailure(f.Path, "extraction", err)
-		return docStatusFailed
+		return docStatusFailed, nil
 	}
 	run.warnExtraction(f.Path, res)
 	lineCount := strings.Count(res.Content, "\n") + 1
@@ -105,12 +119,15 @@ func (idx *Indexer) syncDocumentFile(run *syncRun, col *store.Collection, f sour
 		FastFields:   fastFields,
 	})
 	if err != nil {
+		if ctxErr := run.ctx.Err(); ctxErr != nil {
+			return docStatusFailed, ctxErr
+		}
 		run.warnf("  WARN: index %s: %v\n", f.Path, err)
 		run.recordFailure(f.Path, "persistence", err)
-		return docStatusFailed
+		return docStatusFailed, nil
 	}
 	if err := idx.recordSemanticSyncState(run, col.Type, docID, fastFields, docChunks); err != nil {
 		run.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
 	}
-	return docStatusIndexed
+	return docStatusIndexed, nil
 }

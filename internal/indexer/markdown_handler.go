@@ -16,7 +16,7 @@ func (idx *Indexer) syncMarkdown(run *syncRun, col *store.Collection) error {
 	for _, f := range files {
 		diskPaths[f.Path] = true
 	}
-	if err := idx.cleanupOrphansAfterScan(run, col, scanIssues, diskPaths, "documents"); err != nil {
+	if err := idx.cleanupOrphansAfterScan(run, col, scanIssues, diskPaths, "markdown documents"); err != nil {
 		return err
 	}
 
@@ -28,6 +28,9 @@ func (idx *Indexer) syncMarkdown(run *syncRun, col *store.Collection) error {
 		}
 		_, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 		if err != nil {
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			run.failFile(f.Path, "persistence", "skip check", err)
 			failed++
 			continue
@@ -51,6 +54,9 @@ func (idx *Indexer) syncMarkdown(run *syncRun, col *store.Collection) error {
 			FastFields:   idx.enricher.Enrich(run, col.Type, f.Path, f.Metadata, mdChunks),
 		})
 		if err != nil {
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			run.warnf("  WARN: index %s: %v\n", f.Path, err)
 			run.recordFailure(f.Path, "persistence", err)
 			failed++

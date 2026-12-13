@@ -32,6 +32,9 @@ func (idx *Indexer) syncImage(run *syncRun, col *store.Collection) error {
 		}
 		_, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 		if err != nil {
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			run.failFile(f.Path, "persistence", "skip check", err)
 			failed++
 			continue
@@ -53,6 +56,9 @@ func (idx *Indexer) syncImage(run *syncRun, col *store.Collection) error {
 			FastFields:   idx.enricher.Enrich(run, col.Type, f.Name, nil, chunks),
 		})
 		if err != nil {
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			run.warnf("  WARN: index %s: %v\n", f.Path, err)
 			run.recordFailure(f.Path, "persistence", err)
 			failed++
@@ -97,6 +103,9 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 		}
 		_, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 		if err != nil {
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			run.failFile(f.Path, "persistence", "skip check", err)
 			failed++
 			continue
@@ -108,6 +117,9 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 
 		res, err := ext.Extract(run.ctx, f.Path)
 		if err != nil {
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			run.warnf("  WARN: extract %s: %v\n", f.Path, err)
 			run.recordFailure(f.Path, "extraction", err)
 			failed++
@@ -158,6 +170,9 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 			FastFields:   fastFields,
 		})
 		if err != nil {
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			run.warnf("  WARN: index %s: %v\n", f.Path, err)
 			run.recordFailure(f.Path, "persistence", err)
 			failed++
