@@ -33,8 +33,6 @@ type Logger interface {
 	Printf(format string, args ...any)
 }
 
-// newline stands in for a bare fmt.Println so loggers stay one-method.
-
 // Mode is the resolved embedding path for one pass. It is produced by
 // SelectMode from the config embedding.mode plus the CLI --realtime/--batch
 // overrides and the provider capability contract.
@@ -371,24 +369,7 @@ func (p *Pipeline) embedPendingContext(ctx context.Context, opts Options, log Lo
 			return nil
 		}
 		saved, streamErr := p.streamBatchPendingChunks(ctx, opts, log, total-images, images, sink)
-		// Publish semantics mirror the realtime path below: a deferred
-		// pass that saved earlier segments owes the graph a publish even
-		// when a later segment fails; an eager pass already published
-		// every saved segment as it went.
-		if streamErr != nil && !(sink.deferred && saved > 0) {
-			return streamErr
-		}
-		if streamErr != nil && ctx.Err() == nil {
-			log.Printf("\n  publishing the %d chunk(s) saved before the failure\n", saved)
-		}
-		publishErr := p.publishSaved(ctx, opts, log, sink, saved)
-		if streamErr != nil && publishErr != nil {
-			return errors.Join(streamErr, publishErr)
-		}
-		if publishErr != nil {
-			return publishErr
-		}
-		return streamErr
+		return p.finishEmbedPass(ctx, opts, log, sink, saved, streamErr)
 	}
 
 	// Realtime/VL passes stream the pending set in keyset pages of
@@ -406,21 +387,25 @@ func (p *Pipeline) embedPendingContext(ctx context.Context, opts Options, log Lo
 	}
 	log.Printf("Found %d chunks needing embeddings (%d text, %d image)", total, total-images, images)
 	persisted, streamErr := p.streamPendingChunks(ctx, opts, log, total-images, images, sink)
-	// A deferred pass saves vectors to SQLite without touching the graph, and
-	// a later incremental sync never repairs IDs that are already in it. So
-	// the pass must publish even when it stops early — provider failure or
-	// interrupt alike: the batches saved before the stop would otherwise keep
-	// serving their old vectors. An eager pass published every batch as it
-	// went.
-	if streamErr != nil && !(sink.deferred && persisted > 0) {
+	return p.finishEmbedPass(ctx, opts, log, sink, persisted, streamErr)
+}
+
+// finishEmbedPass publishes what a stopped pass saved. A deferred pass writes
+// vectors to SQLite without touching the graph, and a later incremental sync
+// never repairs IDs that are already in it, so it must publish even when the
+// pass stops early — provider failure or interrupt alike: the batches saved
+// before the stop would otherwise keep serving their old vectors. An eager
+// pass already published every batch as it went. A provider failure announces
+// its own publish; an interrupt is announced by publishSaved, which also
+// covers the interrupt that lands later.
+func (p *Pipeline) finishEmbedPass(ctx context.Context, opts Options, log Logger, sink embeddingSink, saved int, streamErr error) error {
+	if streamErr != nil && !(sink.deferred && saved > 0) {
 		return streamErr
 	}
-	// A provider failure announces its own publish; an interrupt is announced
-	// by publishSaved, which also covers the interrupt that lands later.
 	if streamErr != nil && ctx.Err() == nil {
-		log.Printf("\n  publishing the %d chunk(s) saved before the failure\n", persisted)
+		log.Printf("\n  publishing the %d chunk(s) saved before the failure\n", saved)
 	}
-	publishErr := p.publishSaved(ctx, opts, log, sink, persisted)
+	publishErr := p.publishSaved(ctx, opts, log, sink, saved)
 	if streamErr != nil && publishErr != nil {
 		return errors.Join(streamErr, publishErr)
 	}
