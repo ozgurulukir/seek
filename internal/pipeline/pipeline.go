@@ -154,21 +154,52 @@ const batchPendingChunkPage = 500
 
 // Async-batch segment bounds. The count bound keeps one provider job's
 // result payload comfortably under the embed client's 256 MiB download cap
-// for realistic dimensions (2000 chunks × ≤4096 dims ≈ 100 MB of JSON); the
-// byte bound caps the upload payload for large-chunk configurations. A
-// single chunk larger than the byte bound still forms its own segment.
+// (embed.MaxBatchResponseBytes); the byte bound caps the upload payload for
+// large-chunk configurations. A single chunk larger than the byte bound
+// still forms its own segment.
 //
-// Known residual (from #271): the count bound is dimension-blind, so an
-// extreme-dimension config (>~8000 dims, beyond any current model) can
-// still trip the 256 MiB download cap within one 2000-chunk segment. That
-// surfaces as a retryable provider error with the segment left pending —
-// no corruption — but every segment fails identically, so such a config
-// could never progress. Bounding by dimension would couple the pipeline
-// to the embed client's cap constant; revisit only if such configs appear.
+// The count bound is dimension-aware: batchSegmentChunksForDimensions
+// derives it from the configured embedding dimensions so a segment's result
+// payload stays under half the download cap even at extreme dimensions
+// (at ≤4096 dims the 2000-chunk maximum is unchanged). Residual: when the
+// configured dimensions are omitted (dims == 0, meaning the provider
+// default applies) the derivation assumes DefaultEmbeddingDimensions, so a
+// provider returning more dimensions than requested can still trip the cap
+// within one segment. That surfaces as a retryable provider error with the
+// segment left pending — no corruption — but every segment would fail
+// identically until the configured dimensions match the provider's output.
 const (
 	batchSegmentMaxChunks = 2000
 	batchSegmentMaxBytes  = 8 << 20 // 8 MiB of chunk text per segment
 )
+
+// batchDownloadBytesPerFloat is a conservative estimate of the JSON bytes
+// one embedding float occupies in a batch result download (a float32 in
+// decimal text plus its separator), used to bound a segment's result
+// payload by dimension.
+const batchDownloadBytesPerFloat = 16
+
+// batchSegmentChunksForDimensions derives the async-batch segment count
+// bound from the configured embedding dimensions: half the embed client's
+// download cap (2x headroom) divided by the estimated per-vector JSON size.
+// At ≤4096 dims the result is batchSegmentMaxChunks (2000) unchanged;
+// 8192 dims yields 1024 and 16384 yields 512. A non-positive dims means the
+// provider default applies, so DefaultEmbeddingDimensions is assumed. The
+// overflow guard keeps dims * batchDownloadBytesPerFloat from wrapping for
+// absurd dimension values: such a config still forms one-chunk segments.
+func batchSegmentChunksForDimensions(dims int) int {
+	if dims <= 0 {
+		dims = config.DefaultEmbeddingDimensions
+	}
+	budget := embed.MaxBatchResponseBytes / 2
+	if dims > budget/batchDownloadBytesPerFloat {
+		return 1
+	}
+	if byDims := budget / (dims * batchDownloadBytesPerFloat); byDims < batchSegmentMaxChunks {
+		return byDims
+	}
+	return batchSegmentMaxChunks
+}
 
 // pendingPageSize derives the keyset page size from the configured chunk
 // size so one in-flight page stays within roughly one segment's byte
@@ -180,6 +211,13 @@ const (
 // exceed the budget by the UTF-8 expansion factor, and chunks persisted
 // under a larger historical MaxSize are not bounded by the current value
 // — the residual is at most one oversized page held in memory.
+//
+// The page size floors at 1: at Chunk.MaxSize >= 8 MiB (batchSegmentMaxBytes)
+// the derivation yields 1, so the pass pays one keyset query per chunk and
+// realtime batching degenerates to one chunk per page. That floor is
+// deliberate — a page must hold at least one chunk to make progress — and
+// the per-chunk query cost at such extreme chunk sizes is accepted rather
+// than complicating the streaming loop.
 func pendingPageSize(maxChunkSize int) int {
 	if maxChunkSize <= 0 {
 		return batchPendingChunkPage
@@ -198,10 +236,12 @@ func New(cfg *config.AppConfig, db *store.Store, idx *indexer.Indexer, provider 
 	// selection sees a consistent capability contract regardless of how the
 	// bundle was constructed.
 	pageSize := batchPendingChunkPage
+	batchSegmentSize := batchSegmentMaxChunks
 	if cfg != nil {
 		pageSize = pendingPageSize(cfg.Config.Chunk.MaxSize)
+		batchSegmentSize = batchSegmentChunksForDimensions(cfg.Config.Embedding.Dimensions)
 	}
-	return &Pipeline{cfg: cfg, db: db, indexer: idx, provider: provider.NormalizeCapabilities(), pageSize: pageSize, batchSegmentSize: batchSegmentMaxChunks, batchSegmentBytes: batchSegmentMaxBytes}
+	return &Pipeline{cfg: cfg, db: db, indexer: idx, provider: provider.NormalizeCapabilities(), pageSize: pageSize, batchSegmentSize: batchSegmentSize, batchSegmentBytes: batchSegmentMaxBytes}
 }
 
 // Sync indexes one collection and, unless disabled, embeds only the chunks
