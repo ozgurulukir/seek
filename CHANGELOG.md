@@ -5,6 +5,25 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(indexer): an unreadable conversation transcript no longer deletes its
+  indexed document**: the conversation sync ran orphan cleanup even after a
+  scan reported files it could not read (a permission error or transient
+  lock excludes a transcript from the scan's seen set), so the cleanup
+  treated the still-existing file as deleted and silently removed its
+  document, FTS row, and embeddings until a later sync happened to read the
+  file again. Every other format handler already skipped cleanup on an
+  incomplete scan; the decision now lives in one shared gate
+  (`cleanupOrphansAfterScan`) that the markdown, documents, images, PDF,
+  and conversation handlers all go through — the conversation path
+  inherits the protection (the code and parser handlers keep their distinct
+  gates: code scans report skipped paths rather than scan issues, and parser
+  cleanup keys on incomplete session drains rather than scan issues), and a
+  complete scan still cleans up as before.
+- **fix(source): unreadable parser overrides warn instead of silently
+  falling back**: an override file (or the whole override directory) that
+  exists but cannot be read now prints a `WARN:` line and falls back to the
+  embedded schema, instead of silently masquerading as it; a missing
+  override stays silent as before.
 - **fix(pipeline): stream the async batch pass in bounded segments**: the
   batch embed pass fetched the entire pending set into memory (decoded
   content included) and uploaded it as one provider job, so a fresh index

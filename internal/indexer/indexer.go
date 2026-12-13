@@ -334,17 +334,13 @@ func (idx *Indexer) syncConversation(
 	if err != nil {
 		return err
 	}
-	for _, issue := range scanIssues {
-		run.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
-		run.recordFailure(issue.Path, "scan", issue.Err)
-	}
 
 	diskPaths := make(map[string]bool, len(files))
 	for _, f := range files {
 		diskPaths[f.Path] = true
 	}
-	if _, err := idx.safeCleanupOrphans(run, col, diskPaths, "conversations"); err != nil {
-		return fmt.Errorf("cleanup conversations: %w", err)
+	if err := idx.cleanupOrphansAfterScan(run, col, scanIssues, diskPaths, "conversations"); err != nil {
+		return err
 	}
 
 	var indexed, skipped, totalImages, failed int
@@ -655,6 +651,27 @@ func (idx *Indexer) safeCleanupOrphans(run *syncRun, col *store.Collection, live
 		return 0, nil
 	}
 	return idx.cleanupOrphans(run, col.ID, livePaths, label)
+}
+
+// cleanupOrphansAfterScan owns the scan-completeness gate every format handler
+// must apply before orphan cleanup: a scan that could not enumerate a file
+// leaves it out of the seen set, so trusting that set would delete the
+// document of a file that still exists on disk (a conversation transcript
+// excluded by a hash failure deleted its indexed document until this gate
+// lived here). The issues are warned and recorded here, next to the decision
+// they invalidate; a complete scan cleans up as usual.
+func (idx *Indexer) cleanupOrphansAfterScan(run *syncRun, col *store.Collection, scanIssues []source.ScanIssue, livePaths map[string]bool, label string) error {
+	if len(scanIssues) > 0 {
+		for _, issue := range scanIssues {
+			run.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
+			run.recordFailure(issue.Path, "scan", issue.Err)
+		}
+		return nil
+	}
+	if _, err := idx.safeCleanupOrphans(run, col, livePaths, label); err != nil {
+		return fmt.Errorf("cleanup %s: %w", label, err)
+	}
+	return nil
 }
 
 func toIndexChunks(chunks []chunk.Chunk, withLines bool) []store.IndexChunk {
