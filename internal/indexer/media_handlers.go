@@ -180,6 +180,9 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 		}
 		if err := idx.recordSemanticSyncState(run, col.Type, docID, fastFields, indexChunks); err != nil {
 			run.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 		}
 
 		indexed++

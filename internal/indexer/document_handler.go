@@ -128,6 +128,9 @@ func (idx *Indexer) syncDocumentFile(run *syncRun, col *store.Collection, f sour
 	}
 	if err := idx.recordSemanticSyncState(run, col.Type, docID, fastFields, docChunks); err != nil {
 		run.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
+		if ctxErr := run.ctx.Err(); ctxErr != nil {
+			return docStatusFailed, ctxErr
+		}
 	}
 	return docStatusIndexed, nil
 }

@@ -74,6 +74,12 @@ func TestMarkdownCancelDuringUpsertOnLastFileReturnsContextError(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
+	// The collection-level failure is still counted (Failed > 0 keeps
+	// cmd/sync outcome detection working); only the spurious per-file
+	// persistence entry is gone.
+	if report.Failed != 1 {
+		t.Errorf("report.Failed = %d, want 1 (collection-kind cancellation entry)", report.Failed)
+	}
 	assertNoFailureKind(t, report, "persistence")
 }
 
@@ -107,6 +113,9 @@ func TestDocumentsCancelDuringExtractReturnsContextError(t *testing.T) {
 	report, err := idx.SyncCollectionWithReport(ctx, col, nopLogger{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if report.Failed != 1 {
+		t.Errorf("report.Failed = %d, want 1 (collection-kind cancellation entry)", report.Failed)
 	}
 	assertNoFailureKind(t, report, "extraction")
 }

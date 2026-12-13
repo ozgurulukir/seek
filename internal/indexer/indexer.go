@@ -493,6 +493,9 @@ func (idx *Indexer) syncConversation(
 		if text != "" {
 			if err := idx.recordSemanticSyncState(run, col.Type, docID, request.FastFields, enrichChunks); err != nil {
 				run.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
+				if ctxErr := run.ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
 			}
 		}
 
