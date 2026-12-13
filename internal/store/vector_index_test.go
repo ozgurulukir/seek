@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ozgurulukir/seek/internal/config"
@@ -721,17 +722,18 @@ func TestCancelledFullSyncLeavesGenerationAndGraph(t *testing.T) {
 
 // cancelAfterCallsContext cancels the parent once Err has been called
 // more than limit times, landing the cancellation deterministically
-// inside a scan instead of racing a goroutine against it.
+// inside a scan instead of racing a goroutine against it. The counter
+// is atomic because database/sql may call Err from its watcher
+// goroutine as well as the scan goroutine.
 type cancelAfterCallsContext struct {
 	context.Context
 	cancel context.CancelFunc
 	limit  int
-	calls  int
+	calls  atomic.Int32
 }
 
 func (c *cancelAfterCallsContext) Err() error {
-	c.calls++
-	if c.calls > c.limit {
+	if c.calls.Add(1) > int32(c.limit) {
 		c.cancel()
 	}
 	return c.Context.Err()
