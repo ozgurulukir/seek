@@ -20,15 +20,8 @@ func (idx *Indexer) syncImage(run *syncRun, col *store.Collection) error {
 	for _, f := range files {
 		diskPaths[f.Path] = true
 	}
-	if len(scanIssues) == 0 {
-		if _, err := idx.safeCleanupOrphans(run, col, diskPaths, "images"); err != nil {
-			return fmt.Errorf("cleanup images: %w", err)
-		}
-	} else {
-		for _, issue := range scanIssues {
-			run.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
-			run.recordFailure(issue.Path, "scan", issue.Err)
-		}
+	if err := idx.cleanupOrphansAfterScan(run, col, scanIssues, diskPaths, "images"); err != nil {
+		return err
 	}
 
 	var indexed, skipped, failed int
@@ -87,15 +80,8 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 	for _, f := range files {
 		diskPaths[f.Path] = true
 	}
-	if len(scanIssues) == 0 {
-		if _, err := idx.safeCleanupOrphans(run, col, diskPaths, "PDFs"); err != nil {
-			return fmt.Errorf("cleanup PDFs: %w", err)
-		}
-	} else {
-		for _, issue := range scanIssues {
-			run.warnf("  WARN: scan %s: %v\n", issue.Path, issue.Err)
-			run.recordFailure(issue.Path, "scan", issue.Err)
-		}
+	if err := idx.cleanupOrphansAfterScan(run, col, scanIssues, diskPaths, "PDFs"); err != nil {
+		return err
 	}
 
 	ext, err := idx.extractorFor(col)
