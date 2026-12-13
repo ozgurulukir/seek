@@ -50,7 +50,10 @@ All notable changes to `seek` are documented here. This follows
   falling back**: an override file (or the whole override directory) that
   exists but cannot be read now prints a `WARN:` line and falls back to the
   embedded schema, instead of silently masquerading as it; a missing
-  override stays silent as before.
+  override stays silent as before. When the override directory itself is
+  shadowed by a plain file, `List` warns once for that root cause instead
+  of once per embedded schema; genuinely unreadable override files in a
+  real directory still warn per file.
 - **fix(pipeline): stream the async batch pass in bounded segments**: the
   batch embed pass fetched the entire pending set into memory (decoded
   content included) and uploaded it as one provider job, so a fresh index
