@@ -104,6 +104,9 @@ func (idx *Indexer) syncParserDef(run *syncRun, col *store.Collection) error {
 			FastFields:   idx.enricher.Enrich(run, col.Type, docPath, session.Metadata, parserChunks),
 		})
 		if err != nil {
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			run.warnf("  WARN: index %s: %v\n", docPath, err)
 			run.recordFailure(docPath, "persistence", err)
 			failed++

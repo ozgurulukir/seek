@@ -58,6 +58,17 @@ All notable changes to `seek` are documented here. This follows
   realtime: a deferred pass publishes its saved prefix even when a later
   segment fails, and unsaved chunks stay pending for retry. Text/image
   split, pending accounting, and log lines are unchanged.
+- **fix(indexer): propagate cancellation swallowed on a handler's last
+  file**: per-file failures (skip check, extract, upsert) are recorded and
+  the loop continues, with cancellation only detected at the top of the
+  next iteration — so a cancel landing during the last file's operation
+  was recorded as a spurious `persistence` failure and the handler
+  returned success. Every handler loop (markdown, images, PDF, documents,
+  code, conversations, parser definitions) now re-checks the context
+  after a per-file error and returns the context error directly; the
+  failed file's hash is never updated, so the next sync retries it. The
+  markdown orphan-cleanup error also regains its distinct
+  `cleanup markdown documents` wording.
 - **fix(store): stamp vector-index generation at publish time**: the HNSW
   manifest generation was recomputed from SQLite at `Close`/`Flush` time, so
   any DB↔graph drift that began and ended before the flush (failed deferred

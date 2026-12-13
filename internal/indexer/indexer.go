@@ -357,6 +357,9 @@ func (idx *Indexer) syncConversation(
 		// re-fetches the same row.
 		existing, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 		if err != nil {
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			run.failFile(f.Path, "persistence", "skip check", err)
 			failed++
 			continue
@@ -368,6 +371,9 @@ func (idx *Indexer) syncConversation(
 
 		lineCount, err := source.CountLinesContext(run.ctx, f.Path)
 		if err != nil {
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			run.failFile(f.Path, "scan", "count lines", err)
 			failed++
 			continue
@@ -385,6 +391,9 @@ func (idx *Indexer) syncConversation(
 
 		batch, err := parseFile(f.Path, fromLine)
 		if err != nil {
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			run.failFile(f.Path, "scan", "parse", err)
 			failed++
 			continue
@@ -409,6 +418,9 @@ func (idx *Indexer) syncConversation(
 			// would re-parse this file on every subsequent sync.
 			if existing != nil && fromLine > 0 {
 				if err := idx.db.UpdateDocumentContentHashAndLineCountContext(run.ctx, existing.ID, f.ContentHash, lineCount); err != nil {
+					if ctxErr := run.ctx.Err(); ctxErr != nil {
+						return ctxErr
+					}
 					run.failFile(f.Path, "persistence", "update content hash", err)
 					failed++
 					continue
@@ -426,6 +438,9 @@ func (idx *Indexer) syncConversation(
 		// chunk text and its line numbers are relative to the delta.
 		baseSeq, err := idx.conversationBaseSeq(run, existing, fromLine, f.Path)
 		if err != nil {
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			run.warnf("  WARN: %v\n", err)
 			run.recordFailure(f.Path, "persistence", err)
 			failed++
@@ -454,6 +469,9 @@ func (idx *Indexer) syncConversation(
 		if fromLine > 0 && text != "" {
 			prior, loadErr := idx.db.ListChunksForDocumentContext(run.ctx, existing.ID)
 			if loadErr != nil {
+				if ctxErr := run.ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
 				run.failFile(f.Path, "persistence", "load chunks", loadErr)
 				failed++
 				continue
@@ -465,6 +483,9 @@ func (idx *Indexer) syncConversation(
 		}
 		docID, err := idx.writeConversationDocument(run, request, fromLine)
 		if err != nil {
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			run.failFile(f.Path, "persistence", "index", err)
 			failed++
 			continue
@@ -472,6 +493,9 @@ func (idx *Indexer) syncConversation(
 		if text != "" {
 			if err := idx.recordSemanticSyncState(run, col.Type, docID, request.FastFields, enrichChunks); err != nil {
 				run.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
+				if ctxErr := run.ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
 			}
 		}
 

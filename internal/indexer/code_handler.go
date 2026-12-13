@@ -35,6 +35,9 @@ func (idx *Indexer) syncCode(run *syncRun, col *store.Collection) error {
 		}
 		isSkipped, err := idx.indexCodeFile(run, col, file)
 		if err != nil {
+			if ctxErr := run.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			run.warnf("  WARN: %v\n", err)
 			run.recordFailure(file.Path, "persistence", err)
 			failed++
