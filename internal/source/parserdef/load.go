@@ -125,7 +125,16 @@ func listFrom(overrideDir string) ([]LoadedDef, error) {
 		mu     sync.Mutex
 	)
 
-	processEmbedded(overrideDir, entries, &result, seen, &mu)
+	// A plain file where the override directory should be shadows every
+	// per-schema override read with the same root cause. Detect it once
+	// here so processEmbedded does not re-warn per embedded schema; the
+	// single directory WARN in processUserOverrides names the cause.
+	shadowed := false
+	if info, err := os.Stat(overrideDir); err == nil && !info.IsDir() {
+		shadowed = true
+	}
+
+	processEmbedded(overrideDir, entries, shadowed, &result, seen, &mu)
 	processUserOverrides(overrideDir, &result, seen, &mu)
 
 	sort.Slice(result, func(i, j int) bool {
@@ -134,7 +143,7 @@ func listFrom(overrideDir string) ([]LoadedDef, error) {
 	return result, nil
 }
 
-func processEmbedded(overrideDir string, entries []os.DirEntry, result *[]LoadedDef, seen map[string]bool, mu *sync.Mutex) {
+func processEmbedded(overrideDir string, entries []os.DirEntry, shadowed bool, result *[]LoadedDef, seen map[string]bool, mu *sync.Mutex) {
 	var wg sync.WaitGroup
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {
@@ -146,7 +155,7 @@ func processEmbedded(overrideDir string, entries []os.DirEntry, result *[]Loaded
 		go func(entry os.DirEntry, schemaName string) {
 			defer wg.Done()
 
-			loaded, ok := loadEmbeddedOrOverride(overrideDir, entry, schemaName)
+			loaded, ok := loadEmbeddedOrOverride(overrideDir, entry, schemaName, shadowed)
 			if !ok {
 				return
 			}
@@ -160,24 +169,30 @@ func processEmbedded(overrideDir string, entries []os.DirEntry, result *[]Loaded
 	wg.Wait()
 }
 
-func loadEmbeddedOrOverride(overrideDir string, entry os.DirEntry, schemaName string) (LoadedDef, bool) {
+func loadEmbeddedOrOverride(overrideDir string, entry os.DirEntry, schemaName string, shadowed bool) (LoadedDef, bool) {
 	// If a user override exists, it completely wins (consistent with Load).
-	overridePath := filepath.Join(overrideDir, schemaName+".yaml")
-	overrideData, oErr := os.ReadFile(overridePath)
-	if oErr == nil {
-		def, err := parseSchema(overrideData, overridePath)
-		loaded := LoadedDef{
-			Name:     schemaName,
-			Embedded: true,       // an embedded version exists
-			Override: err == nil, // override is true only if user override parsed successfully
-			Def:      def,
+	// When the override dir is shadowed by a plain file every read fails
+	// with the same cause, warned once for the dir by
+	// processUserOverrides (which runs after this in listFrom) — skip
+	// the read and its duplicate WARN.
+	if !shadowed {
+		overridePath := filepath.Join(overrideDir, schemaName+".yaml")
+		overrideData, oErr := os.ReadFile(overridePath)
+		if oErr == nil {
+			def, err := parseSchema(overrideData, overridePath)
+			loaded := LoadedDef{
+				Name:     schemaName,
+				Embedded: true,       // an embedded version exists
+				Override: err == nil, // override is true only if user override parsed successfully
+				Def:      def,
+			}
+			if err != nil {
+				loaded.Def = nil // parse error → nil def
+			}
+			return loaded, true
 		}
-		if err != nil {
-			loaded.Def = nil // parse error → nil def
-		}
-		return loaded, true
+		warnOverrideUnreadable(overridePath, oErr, "using embedded schema")
 	}
-	warnOverrideUnreadable(overridePath, oErr, "using embedded schema")
 
 	// No override — use the embedded version.
 	data, err := embeddedSchemas.ReadFile("parsers/" + entry.Name())

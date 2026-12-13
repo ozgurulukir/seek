@@ -399,10 +399,55 @@ func TestListWithUnreadableOverrideDirWarns(t *testing.T) {
 		t.Fatal("List returned no embedded schemas")
 	}
 	got := drain()
-	if n := strings.Count(got, "WARN: parser override"); n == 0 {
-		t.Fatalf("unreadable override dir was not warned: %q", got)
+	// One root cause (the shadowed dir) must warn exactly once — the
+	// directory WARN — not once per embedded schema on top of it.
+	if n := strings.Count(got, "WARN: parser override"); n != 1 {
+		t.Fatalf("shadowed override dir warned %d times, want exactly 1: %q", n, got)
 	}
 	if runtime.GOOS != "windows" && !strings.Contains(got, "skipping user overrides") {
 		t.Fatalf("unreadable override dir was not warned: %q", got)
+	}
+}
+
+// TestListWithUnreadableOverrideFileWarnsOnce pins the per-file side of
+// the dedup: in a real override directory, one genuinely unreadable
+// override file still warns (naming that file) and falls back to its
+// embedded schema, while the other schemas stay silent.
+func TestListWithUnreadableOverrideFileWarnsOnce(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	// An override path that is a directory: os.ReadFile fails with EISDIR.
+	overrideDir := filepath.Join(tmpHome, ".config", "seek", "parsers")
+	if err := os.MkdirAll(filepath.Join(overrideDir, "opencode.yaml"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	drain := captureStderr(t)
+	defs, err := List()
+	if err != nil {
+		t.Fatalf("List must still serve embedded schemas: %v", err)
+	}
+	var found *LoadedDef
+	for i := range defs {
+		if defs[i].Name == "opencode" {
+			found = &defs[i]
+		}
+	}
+	if found == nil || !found.Embedded || found.Override || found.Def == nil {
+		t.Fatalf("opencode = %+v, want the embedded schema after fallback", found)
+	}
+	got := drain()
+	if runtime.GOOS == "windows" {
+		// Windows swallows the directory-read failure differently; the
+		// fallback above is the contract pinned here.
+		return
+	}
+	if n := strings.Count(got, "WARN: parser override"); n != 1 {
+		t.Fatalf("unreadable override file warned %d times, want exactly 1: %q", n, got)
+	}
+	if !strings.Contains(got, "opencode.yaml") {
+		t.Fatalf("per-file WARN must name the unreadable file: %q", got)
 	}
 }
