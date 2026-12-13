@@ -31,6 +31,18 @@ type pendingEmbedding struct {
 	emb []byte
 }
 
+// feedGenerationHash feeds one (id, embedding) row into the generation hash.
+// It is the single definition of the generation byte stream — the id as a
+// little-endian uint64 followed by the raw blob, empty blobs included — so
+// the stamp a full sync captures while draining and the standalone
+// recomputation in vectorGenerationContext can never drift apart.
+func feedGenerationHash(h hash.Hash, chunkID int64, blob []byte) {
+	var idBuf [8]byte
+	binary.LittleEndian.PutUint64(idBuf[:], uint64(chunkID))
+	_, _ = h.Write(idBuf[:])
+	_, _ = h.Write(blob)
+}
+
 // drainPendingEmbeddings drains one batch of (id, embedding) rows into
 // pendingEmbedding items, skipping empty blobs, and closes the cursor before
 // any decode/Add work runs against it. scanned counts every row seen (empty
@@ -38,13 +50,12 @@ type pendingEmbedding struct {
 // lastScannedID reports the highest row id seen so pagination advances even
 // through all-empty batches. errPrefix names the caller in row-iteration errors.
 //
-// When h is non-nil it is fed every scanned row (id LE ‖ blob, empty blobs
-// included) in scan order — the exact input vectorGenerationContext hashes —
-// so a full sync can capture the generation of the state it is building from
+// When h is non-nil it is fed every scanned row in scan order via
+// feedGenerationHash — the exact input vectorGenerationContext hashes — so a
+// full sync can capture the generation of the state it is building from
 // without a second scan. Callers that only load missing rows pass nil.
 func drainPendingEmbeddings(rows *sql.Rows, errPrefix string, h hash.Hash) (items []pendingEmbedding, scanned int, lastScannedID int64, err error) {
 	items = make([]pendingEmbedding, 0)
-	var idBuf [8]byte
 	for rows.Next() {
 		var chunkID int64
 		var embBlob []byte
@@ -55,9 +66,7 @@ func drainPendingEmbeddings(rows *sql.Rows, errPrefix string, h hash.Hash) (item
 		scanned++
 		lastScannedID = chunkID
 		if h != nil {
-			binary.LittleEndian.PutUint64(idBuf[:], uint64(chunkID))
-			_, _ = h.Write(idBuf[:])
-			_, _ = h.Write(embBlob)
+			feedGenerationHash(h, chunkID, embBlob)
 		}
 		if len(embBlob) == 0 {
 			continue
@@ -328,7 +337,7 @@ func (s *Store) SyncVectorIndexIncrementalContext(ctx context.Context) (int, err
 		// later pass; replaced vectors are healed by the full syncs that
 		// own replacements (force passes and
 		// PublishChunkEmbeddingsBatchContext), never by this ID-only scan.
-		if metadata, ok := s.vector().(VectorIndexMetadata); ok && metadata.ManifestGeneration() == "" && s.vector().Len() == dbCount && !s.vectorValuesStale {
+		if generationReestablishable(s.vector(), dbCount, s.vectorValuesStale) {
 			if err := s.establishVectorGeneration(ctx, epoch); err != nil {
 				return 0, err
 			}
@@ -378,13 +387,23 @@ func (s *Store) SyncVectorIndexIncrementalContext(ctx context.Context) (int, err
 	// when the graph size matches the DB embedded set exactly (no ghost
 	// surplus) and no in-graph vector was replaced underneath it;
 	// otherwise leave it unproven for a full sync or recovery to rebuild.
-	if metadata, ok := s.vector().(VectorIndexMetadata); ok && metadata.ManifestGeneration() == "" && s.vector().Len() == dbCount && !s.vectorValuesStale {
+	if generationReestablishable(s.vector(), dbCount, s.vectorValuesStale) {
 		if err := s.establishVectorGeneration(ctx, epoch); err != nil {
 			return added, err
 		}
 	}
 
 	return added, nil
+}
+
+// generationReestablishable is the single home of the re-establish guard: an
+// unstamped graph may be stamped from an incremental pass only when the
+// backend exposes manifest metadata, its size provably covers the DB
+// embedded set, and no in-graph vector was replaced underneath it (ID
+// equality cannot prove value equality).
+func generationReestablishable(idx VectorIndex, dbCount int, valuesStale bool) bool {
+	metadata, ok := idx.(VectorIndexMetadata)
+	return ok && metadata.ManifestGeneration() == "" && idx.Len() == dbCount && !valuesStale
 }
 
 // emptyVectorGeneration is the vectorGeneration of a DB with no embedded
@@ -399,16 +418,13 @@ func (s *Store) vectorGenerationContext(ctx context.Context) (string, error) {
 	}
 	defer rows.Close()
 	h := sha256.New()
-	var idBuf [8]byte
 	for rows.Next() {
 		var id int64
 		var embedding []byte
 		if err := rows.Scan(&id, &embedding); err != nil {
 			return "", err
 		}
-		binary.LittleEndian.PutUint64(idBuf[:], uint64(id))
-		_, _ = h.Write(idBuf[:])
-		_, _ = h.Write(embedding)
+		feedGenerationHash(h, id, embedding)
 	}
 	if err := rows.Err(); err != nil {
 		return "", err

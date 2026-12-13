@@ -792,3 +792,65 @@ func TestDeleteDocumentInvalidatesGeneration(t *testing.T) {
 		t.Errorf("generation after embedded delete = %q, want unproven", got)
 	}
 }
+
+// TestGenerationHashFeedsAgree pins the generation byte stream: the stamp a
+// full sync captures while draining must equal the standalone recomputation,
+// including for a zero-length embedding blob — the row the drain skips from
+// the graph but the generation still hashes. A feed that starts skipping
+// empties drifts the two and this fails.
+func TestGenerationHashFeedsAgree(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	insertVecDoc(t, s, "doc", [][]float32{{1, 0, 0}, {0, 1, 0}})
+	if _, err := s.db.Exec(`UPDATE chunks SET embedding = X'' WHERE seq = 1`); err != nil {
+		t.Fatalf("empty one blob: %v", err)
+	}
+	idx := generationTestIndex(t, s)
+
+	if err := s.SyncVectorIndexContext(context.Background()); err != nil {
+		t.Fatalf("full sync: %v", err)
+	}
+	stamped := idx.ManifestGeneration()
+	if stamped == "" {
+		t.Fatal("full sync must stamp the drain-fed generation")
+	}
+	if stamped == emptyVectorGeneration {
+		t.Fatal("generation of a non-empty DB must differ from the empty-DB generation")
+	}
+	recomputed, err := s.vectorGenerationContext(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stamped != recomputed {
+		t.Errorf("drain-fed generation %q != standalone recomputation %q", stamped, recomputed)
+	}
+}
+
+// TestGenerationReestablishableGuard pins the single-home re-establish
+// guard's truth table: only an unstamped, metadata-bearing graph whose
+// size exactly covers the DB embedded set and whose values are not stale
+// may be restamped from an incremental pass.
+func TestGenerationReestablishableGuard(t *testing.T) {
+	idx := generationTestIndex(t, newTestStore(t))
+	// Fresh HNSW graph: unstamped, empty.
+	if !generationReestablishable(idx, 0, false) {
+		t.Fatal("unstamped empty graph covering an empty DB must be reestablishable")
+	}
+	if generationReestablishable(idx, 1, false) {
+		t.Fatal("size mismatch must not be reestablishable")
+	}
+	if generationReestablishable(idx, 0, true) {
+		t.Fatal("stale values must not be reestablishable")
+	}
+	idx.SetManifestGeneration("stamped")
+	if generationReestablishable(idx, 0, false) {
+		t.Fatal("already-stamped graph must not be reestablishable")
+	}
+	// A backend without manifest metadata (linear scan) never qualifies.
+	if generationReestablishable(newLinearIndex(3), 0, false) {
+		t.Fatal("index without metadata must not be reestablishable")
+	}
+	if generationReestablishable(nil, 0, false) {
+		t.Fatal("nil index must not be reestablishable")
+	}
+}
