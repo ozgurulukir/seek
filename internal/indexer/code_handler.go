@@ -29,6 +29,7 @@ func (idx *Indexer) syncCode(run *syncRun, col *store.Collection) error {
 
 	var indexed, skipped, failed int
 	failed += len(skippedPaths)
+	defer func() { run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed}) }()
 	for _, file := range files {
 		if err := run.ctx.Err(); err != nil {
 			return err
@@ -50,7 +51,6 @@ func (idx *Indexer) syncCode(run *syncRun, col *store.Collection) error {
 		}
 	}
 
-	run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
 	run.log.Printf("Code: %d indexed, %d unchanged", indexed, skipped)
 	if failed > 0 {
 		run.log.Printf(", %d failed", failed)

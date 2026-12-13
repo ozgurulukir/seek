@@ -26,6 +26,7 @@ func (idx *Indexer) syncImage(run *syncRun, col *store.Collection) error {
 
 	var indexed, skipped, failed int
 	failed += len(scanIssues)
+	defer func() { run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed}) }()
 	for _, f := range files {
 		if err := run.ctx.Err(); err != nil {
 			return err
@@ -67,7 +68,6 @@ func (idx *Indexer) syncImage(run *syncRun, col *store.Collection) error {
 		indexed++
 	}
 
-	run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
 	run.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)
 	if failed > 0 {
 		run.log.Printf(", %d failed", failed)
@@ -97,6 +97,7 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 
 	var indexed, skipped, failed int
 	failed += len(scanIssues)
+	defer func() { run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed}) }()
 	for _, f := range files {
 		if err := run.ctx.Err(); err != nil {
 			return err
@@ -193,7 +194,6 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 		}
 	}
 
-	run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
 	run.log.Printf("PDFs: %d indexed, %d unchanged", indexed, skipped)
 	if failed > 0 {
 		run.log.Printf(", %d failed", failed)

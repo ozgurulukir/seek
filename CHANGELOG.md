@@ -5,6 +5,21 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(indexer): preserve Indexed/Skipped counts when a handler aborts on
+  cancellation**: every format handler accumulated its indexed, skipped,
+  and failed counts in locals and flushed them to the SyncReport only
+  after the loop, so a cancellation mid-loop discarded the counts for
+  files already processed while the central accounting still added the
+  collection-level failure. Each handler (markdown, code, documents,
+  images, PDF, conversations, parser definitions) now flushes its exact
+  final report fields from a deferred call registered right after the
+  locals and their scan-issue seeding, replacing the end-of-loop flush;
+  the trailing log lines are unchanged. The deferred flush also covers
+  the parser cleanup-error and conversation prune-error returns, which
+  previously lost their counts the same way. A cancellation landing
+  during the hash skip-check itself has no deterministic test seam (the
+  check reads the concrete store), so the new coverage pins cancellation
+  at the writer, extractor, and parser seams after a first success.
 - **fix(store): embedding-space backup streams to a spool file instead of
   heap**: `collection reindex --allow-vector-space-change` snapshotted the
   entire index — every document with its FTS text, every chunk with plain
