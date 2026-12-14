@@ -420,8 +420,11 @@ func TestBatchSegmentChunksForDimensions(t *testing.T) {
 		{-1, batchSegmentMaxChunks},
 		{1024, batchSegmentMaxChunks},
 		{4096, batchSegmentMaxChunks},
+		{4194, batchSegmentMaxChunks}, // last dim before dropping below batchSegmentMaxChunks
+		{4195, 1999},                  // first dim below batchSegmentMaxChunks
 		{8192, 1024},
 		{16384, 512},
+		{8388608, 1}, // exact budget/batchDownloadBytesPerFloat boundary
 		{1 << 30, 1},
 	}
 	for _, tc := range cases {
