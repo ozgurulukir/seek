@@ -570,3 +570,50 @@ func createCancelParserFixture(t *testing.T, path string) {
 		}
 	}
 }
+
+// TestExtractorErrorPreservesScanIssuesCount pins that scanIssues recorded
+// by cleanupOrphansAfterScan are not dropped from report.Failed when
+// extractorFor returns an error before the per-file loop.
+func TestExtractorErrorPreservesScanIssuesCount(t *testing.T) {
+	cases := []struct {
+		name    string
+		colType store.CollectionType
+		pattern string
+		file    string
+	}{
+		{name: "documents", colType: store.CollectionTypeDocuments, pattern: "", file: "broken.txt"},
+		{name: "pdf", colType: store.CollectionTypePDF, pattern: "*.pdf", file: "broken.pdf"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			brokenPath := filepath.Join(root, tc.file)
+			if err := os.Symlink(filepath.Join(root, "missing-"+tc.file), brokenPath); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+
+			db, tmp, dbPath := openCancelTestStore(t)
+			col, err := db.CreateCollection(tc.name, tc.colType, root, tc.pattern)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			idx := NewWithDependencies(cfgFromTest(t, tmp, dbPath), db, nil, db)
+			idx.WithLogger(nopLogger{})
+
+			report, err := idx.SyncCollectionWithReport(context.Background(), col, nopLogger{})
+			if err == nil || !strings.Contains(err.Error(), "extractor:") {
+				t.Fatalf("err = %v, want extractor error", err)
+			}
+			// 1 scan issue recorded by cleanupOrphansAfterScan + 1 collection-level
+			// failure added by SyncCollectionWithReport.
+			if report.Failed != 2 {
+				t.Errorf("report.Failed = %d, want 2 (1 scan issue + 1 collection failure)", report.Failed)
+			}
+			if len(report.Errors) != 2 {
+				t.Errorf("len(report.Errors) = %d, want 2: %+v", len(report.Errors), report.Errors)
+			}
+		})
+	}
+}

@@ -90,14 +90,14 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 		return err
 	}
 
+	var indexed, skipped, failed int
+	failed += len(scanIssues)
+	defer func() { run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed}) }()
+
 	ext, err := idx.extractorFor(col)
 	if err != nil {
 		return fmt.Errorf("extractor: %w", err)
 	}
-
-	var indexed, skipped, failed int
-	failed += len(scanIssues)
-	defer func() { run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed}) }()
 	for _, f := range files {
 		if err := run.ctx.Err(); err != nil {
 			return err
