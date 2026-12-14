@@ -24,15 +24,16 @@ const maxErrorBody = 2 << 10 // 2KiB
 // ~20 MB, so 64 MiB leaves >3x headroom while a misconfigured or hostile
 // endpoint can no longer exhaust memory on the success path. The async batch
 // result download does NOT go through postJSON because legitimate batch
-// results are larger; it uses its own maxBatchResponseBytes cap below.
+// results are larger; it uses its own MaxBatchResponseBytes cap below.
 const maxResponseBody = 64 << 20 // 64 MiB
 
-// maxBatchResponseBytes bounds successful async batch HTTP response bodies
+// MaxBatchResponseBytes bounds successful async batch HTTP response bodies
 // (upload, create, poll, and result download). Legitimate batch results are
 // larger than realtime responses, so this sits above maxResponseBody, but it
 // is still bounded so a misconfigured or hostile endpoint cannot exhaust
-// memory on the success path.
-const maxBatchResponseBytes = 256 << 20 // 256 MiB
+// memory on the success path. The pipeline derives its async batch segment
+// bound from this cap so a segment's result payload stays under it.
+const MaxBatchResponseBytes = 256 << 20 // 256 MiB
 
 // readLimitedBody reads at most limit bytes from r, plus one extra byte to
 // detect overflow, and returns a clear error when the body exceeds limit. It

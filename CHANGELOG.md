@@ -5,6 +5,21 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(indexer): preserve Indexed/Skipped counts when a handler aborts on
+  cancellation**: every format handler accumulated its indexed, skipped,
+  and failed counts in locals and flushed them to the SyncReport only
+  after the loop, so a cancellation mid-loop discarded the counts for
+  files already processed while the central accounting still added the
+  collection-level failure. Each handler (markdown, code, documents,
+  images, PDF, conversations, parser definitions) now flushes its exact
+  final report fields from a deferred call registered right after the
+  locals and their scan-issue seeding, replacing the end-of-loop flush;
+  the trailing log lines are unchanged. The deferred flush also covers
+  the parser cleanup-error and conversation prune-error returns, which
+  previously lost their counts the same way. A cancellation landing
+  during the hash skip-check itself has no deterministic test seam (the
+  check reads the concrete store), so the new coverage pins cancellation
+  at the writer, extractor, and parser seams after a first success.
 - **fix(store): embedding-space backup streams to a spool file instead of
   heap**: `collection reindex --allow-vector-space-change` snapshotted the
   entire index — every document with its FTS text, every chunk with plain
@@ -72,6 +87,15 @@ All notable changes to `seek` are documented here. This follows
   per segment, and the keyset page size derives from the configured
   `Chunk.MaxSize` so one in-flight page stays within roughly one
   segment's byte budget (unchanged at the default chunk size).
+- **fix(pipeline): bound async batch segments by embedding dimension**: the
+  segment count bound was dimension-blind, so at >~8000 dims a 2000-chunk
+  segment's result payload could exceed the embed client's 256 MiB download
+  cap and every segment would fail identically, leaving such a config
+  unable to progress. The bound now derives from the configured embedding
+  dimensions against the shared `embed.MaxBatchResponseBytes` cap with 2x
+  headroom (unchanged at ≤4096 dims; 8192 dims yields 1024 chunks, 16384
+  yields 512). The cap constant is exported from `internal/embed` so the
+  pipeline bound and the download limit share one source of truth.
 - **fix(indexer): propagate cancellation swallowed on a handler's last
   file**: per-file failures (skip check, extract, upsert) are recorded and
   the loop continues, with cancellation only detected at the top of the

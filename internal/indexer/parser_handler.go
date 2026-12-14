@@ -62,6 +62,9 @@ func (idx *Indexer) syncParserDef(run *syncRun, col *store.Collection) error {
 	}
 
 	var indexed, skipped, failed int
+	defer func() {
+		run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed + len(sessionErrors)})
+	}()
 	seenPaths := make(map[string]bool)
 	for _, session := range sessions {
 		if err := run.ctx.Err(); err != nil {
@@ -126,7 +129,6 @@ func (idx *Indexer) syncParserDef(run *syncRun, col *store.Collection) error {
 	} else {
 		run.warnf("  WARN: skipping orphan cleanup due to %d incomplete scan(s)\n", incompleteScans)
 	}
-	run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed + len(sessionErrors)})
 	run.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)
 	if failed > 0 || len(sessionErrors) > 0 {
 		run.log.Printf(", %d failed", failed+len(sessionErrors))

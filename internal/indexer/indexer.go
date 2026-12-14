@@ -345,6 +345,7 @@ func (idx *Indexer) syncConversation(
 
 	var indexed, skipped, totalImages, failed int
 	failed += len(scanIssues)
+	defer func() { run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed}) }()
 
 	for _, f := range files {
 		if err := run.ctx.Err(); err != nil {
@@ -502,7 +503,6 @@ func (idx *Indexer) syncConversation(
 		indexed++
 	}
 
-	run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Failed: failed})
 	run.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)
 	if totalImages > 0 {
 		run.log.Printf(", %d images", totalImages)
