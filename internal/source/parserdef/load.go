@@ -112,6 +112,58 @@ func List() ([]LoadedDef, error) {
 	return listFrom(parserOverrideDir())
 }
 
+// overrideDirBlocked reports whether the override directory cannot be
+// traversed at all, so every per-schema override read would fail with the
+// same root cause. Two shapes are detected deterministically before any
+// per-schema goroutine runs (dedup there would name a nondeterministic
+// schema):
+//
+//   - a plain file at the override dir or any ancestor (e.g.
+//     ~/.config/seek is a file): Stat(dir) alone fails ENOTDIR on Unix
+//     (and surfaces as ErrNotExist on Windows, where ENOTDIR maps onto
+//     it), so walk ancestors and synthesize the error when one exists
+//     but is not a directory — this covers Windows deterministically.
+//   - a dir without execute permission (000 or r-only 444): Stat(dir)
+//     succeeds, but Stat of a child fails EACCES. Probe an improbable
+//     missing child: ErrPermission means blocked; ErrNotExist means
+//     traversable (a missing dir stays silent, and an x-only 111 dir
+//     still loads overrides — listing it is processUserOverrides'
+//     concern, not this gate's). Any other probe error (e.g. ENOTDIR
+//     from a race, or ELOOP) is treated as blocked: one WARN beats
+//     per-schema spam, and the ancestor walk has already ruled out the
+//     plain-file shapes that would otherwise explain ENOTDIR.
+//
+// The probe-to-read window is a TOCTOU race, but the worst outcome is a
+// duplicate WARN, never a wrong schema.
+func overrideDirBlocked(dir string) (bool, error) {
+	if dir == "" {
+		return false, nil
+	}
+	for path := dir; ; {
+		// A missing or unreachable ancestor (ENOENT/ENOTDIR/EACCES)
+		// says nothing on its own — keep walking; only an existing
+		// non-directory blocks here. The child probe below catches
+		// the permission shapes.
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			return true, fmt.Errorf("not a directory: %s", path)
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			break
+		}
+		path = parent
+	}
+	_, err := os.Stat(filepath.Join(dir, ".seek-probe-missing"))
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return true, &fs.PathError{Op: pe.Op, Path: dir, Err: pe.Err}
+	}
+	return true, err
+}
+
 func listFrom(overrideDir string) ([]LoadedDef, error) {
 	// Collect embedded schema names.
 	entries, err := embeddedSchemas.ReadDir("parsers")
@@ -125,17 +177,20 @@ func listFrom(overrideDir string) ([]LoadedDef, error) {
 		mu     sync.Mutex
 	)
 
-	// A plain file where the override directory should be shadows every
-	// per-schema override read with the same root cause. Detect it once
-	// here so processEmbedded does not re-warn per embedded schema; the
-	// single directory WARN in processUserOverrides names the cause.
-	shadowed := false
-	if info, err := os.Stat(overrideDir); err == nil && !info.IsDir() {
-		shadowed = true
+	// A blocked override dir (plain-file ancestor, or no execute
+	// permission) shadows every per-schema override read with the same
+	// root cause. Detect it once here so processEmbedded does not
+	// re-warn per embedded schema, and warn exactly once for the dir;
+	// processUserOverrides then early-returns without re-warning. When
+	// not blocked, processUserOverrides keeps its own ReadDir WARN
+	// (e.g. an x-only dir it cannot list but can traverse).
+	blocked, blockErr := overrideDirBlocked(overrideDir)
+	if blocked {
+		fmt.Fprintf(os.Stderr, "WARN: parser override dir %s unreadable, skipping user overrides: %v\n", overrideDir, blockErr)
 	}
 
-	processEmbedded(overrideDir, entries, shadowed, &result, seen, &mu)
-	processUserOverrides(overrideDir, &result, seen, &mu)
+	processEmbedded(overrideDir, entries, blocked, &result, seen, &mu)
+	processUserOverrides(overrideDir, blocked, &result, seen, &mu)
 
 	sort.Slice(result, func(i, j int) bool {
 		return result[i].Name < result[j].Name
@@ -143,7 +198,7 @@ func listFrom(overrideDir string) ([]LoadedDef, error) {
 	return result, nil
 }
 
-func processEmbedded(overrideDir string, entries []os.DirEntry, shadowed bool, result *[]LoadedDef, seen map[string]bool, mu *sync.Mutex) {
+func processEmbedded(overrideDir string, entries []os.DirEntry, blocked bool, result *[]LoadedDef, seen map[string]bool, mu *sync.Mutex) {
 	var wg sync.WaitGroup
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {
@@ -155,7 +210,7 @@ func processEmbedded(overrideDir string, entries []os.DirEntry, shadowed bool, r
 		go func(entry os.DirEntry, schemaName string) {
 			defer wg.Done()
 
-			loaded, ok := loadEmbeddedOrOverride(overrideDir, entry, schemaName, shadowed)
+			loaded, ok := loadEmbeddedOrOverride(overrideDir, entry, schemaName, blocked)
 			if !ok {
 				return
 			}
@@ -169,13 +224,13 @@ func processEmbedded(overrideDir string, entries []os.DirEntry, shadowed bool, r
 	wg.Wait()
 }
 
-func loadEmbeddedOrOverride(overrideDir string, entry os.DirEntry, schemaName string, shadowed bool) (LoadedDef, bool) {
+func loadEmbeddedOrOverride(overrideDir string, entry os.DirEntry, schemaName string, blocked bool) (LoadedDef, bool) {
 	// If a user override exists, it completely wins (consistent with Load).
-	// When the override dir is shadowed by a plain file every read fails
-	// with the same cause, warned once for the dir by
-	// processUserOverrides (which runs after this in listFrom) — skip
-	// the read and its duplicate WARN.
-	if !shadowed {
+	// When the override dir is blocked (plain-file ancestor or no
+	// execute permission) every read fails with the same cause, already
+	// warned once for the dir by listFrom — skip the read and its
+	// duplicate WARN.
+	if !blocked {
 		overridePath := filepath.Join(overrideDir, schemaName+".yaml")
 		overrideData, oErr := os.ReadFile(overridePath)
 		if oErr == nil {
@@ -212,7 +267,10 @@ func loadEmbeddedOrOverride(overrideDir string, entry os.DirEntry, schemaName st
 	}, true
 }
 
-func processUserOverrides(overrideDir string, result *[]LoadedDef, seen map[string]bool, mu *sync.Mutex) {
+func processUserOverrides(overrideDir string, blocked bool, result *[]LoadedDef, seen map[string]bool, mu *sync.Mutex) {
+	if blocked {
+		return // already warned once for the dir by listFrom
+	}
 	overrideEntries, err := os.ReadDir(overrideDir)
 	if err != nil {
 		// A missing override dir is the normal no-overrides case; anything

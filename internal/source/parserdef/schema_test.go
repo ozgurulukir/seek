@@ -404,7 +404,7 @@ func TestListWithUnreadableOverrideDirWarns(t *testing.T) {
 	if n := strings.Count(got, "WARN: parser override"); n != 1 {
 		t.Fatalf("shadowed override dir warned %d times, want exactly 1: %q", n, got)
 	}
-	if runtime.GOOS != "windows" && !strings.Contains(got, "skipping user overrides") {
+	if !strings.Contains(got, "skipping user overrides") {
 		t.Fatalf("unreadable override dir was not warned: %q", got)
 	}
 }
@@ -449,5 +449,184 @@ func TestListWithUnreadableOverrideFileWarnsOnce(t *testing.T) {
 	}
 	if !strings.Contains(got, "opencode.yaml") {
 		t.Fatalf("per-file WARN must name the unreadable file: %q", got)
+	}
+}
+
+// TestListWithParentFileShadowingOverrideDirWarnsOnce pins shape 2: a plain
+// file at an ancestor (~/.config/seek) shadows the whole override dir. On
+// Unix Stat(overrideDir) fails ENOTDIR so the single-Stat pre-check missed
+// it and every per-schema read warned; on Windows ENOTDIR maps to
+// ErrNotExist so it warned zero times. Either way the root cause must warn
+// exactly once and embedded schemas must still be served.
+func TestListWithParentFileShadowingOverrideDirWarnsOnce(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	configDir := filepath.Join(tmpHome, ".config")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "seek"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	drain := captureStderr(t)
+	defs, err := List()
+	if err != nil {
+		t.Fatalf("List must still serve embedded schemas: %v", err)
+	}
+	if len(defs) == 0 {
+		t.Fatal("List returned no embedded schemas")
+	}
+	got := drain()
+	if n := strings.Count(got, "WARN: parser override"); n != 1 {
+		t.Fatalf("parent-file-shadowed override dir warned %d times, want exactly 1: %q", n, got)
+	}
+	if !strings.Contains(got, "skipping user overrides") {
+		t.Fatalf("parent-file-shadowed override dir was not warned as skipped: %q", got)
+	}
+}
+
+// TestListWithUnreadableOverrideDirPermissionsWarnsOnce pins shape 1: a
+// directory without execute permission (000, or r-only 444) cannot be
+// traversed to stat/read children, so every per-schema read fails with the
+// same EACCES. The pre-check must collapse that to a single directory WARN.
+// (444 previously warned per schema with no directory WARN at all, because
+// ReadDir succeeds without x.)
+func TestListWithUnreadableOverrideDirPermissionsWarnsOnce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod does not block reads on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 000 does not block root reads")
+	}
+	for _, tt := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"000", 0o000},
+		{"444", 0o444},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpHome := t.TempDir()
+			t.Setenv("HOME", tmpHome)
+			t.Setenv("USERPROFILE", tmpHome)
+
+			overrideDir := filepath.Join(tmpHome, ".config", "seek", "parsers")
+			if err := os.MkdirAll(overrideDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(overrideDir, tt.mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(overrideDir, 0o755) })
+
+			drain := captureStderr(t)
+			defs, err := List()
+			if err != nil {
+				t.Fatalf("List must still serve embedded schemas: %v", err)
+			}
+			if len(defs) == 0 {
+				t.Fatal("List returned no embedded schemas")
+			}
+			got := drain()
+			if n := strings.Count(got, "WARN: parser override"); n != 1 {
+				t.Fatalf("unreadable override dir (mode %s) warned %d times, want exactly 1: %q", tt.name, n, got)
+			}
+			if !strings.Contains(got, "skipping user overrides") {
+				t.Fatalf("unreadable override dir (mode %s) was not warned as skipped: %q", tt.name, got)
+			}
+			if strings.Contains(got, ".seek-probe-missing") {
+				t.Fatalf("unreadable override dir (mode %s) leaked probe filename: %q", tt.name, got)
+			}
+		})
+	}
+}
+
+// TestListWithExecuteOnlyOverrideDirStillLoadsOverrides pins the x-only
+// (111) preservation case: the dir can be traversed (child stat/read work)
+// but not listed, so the traversability probe must not block it — overrides
+// still load via the per-schema path and the failing ReadDir warns once.
+func TestListWithExecuteOnlyOverrideDirStillLoadsOverrides(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod does not block reads on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 111 does not block root reads")
+	}
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	overrideDir := filepath.Join(tmpHome, ".config", "seek", "parsers")
+	if err := os.MkdirAll(overrideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	overrideContent := []byte(`
+format: 1
+name: opencode
+description: OVERRIDE VERSION
+sources:
+  - driver: sqlite
+    paths: ["~/test.db"]
+    versions:
+      - version: 1
+        sessions:
+          query: SELECT id FROM s
+          id: id
+        messages:
+          query: SELECT 'u' AS role, 'hi' AS content
+          role: role
+          content: content
+`)
+	if err := os.WriteFile(filepath.Join(overrideDir, "opencode.yaml"), overrideContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(overrideDir, 0o111); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(overrideDir, 0o755) })
+
+	drain := captureStderr(t)
+	defs, err := List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var found *LoadedDef
+	for i := range defs {
+		if defs[i].Name == "opencode" {
+			found = &defs[i]
+		}
+	}
+	if found == nil || !found.Override || found.Def == nil || found.Def.Description != "OVERRIDE VERSION" {
+		t.Fatalf("opencode = %+v, want the user override loaded through the x-only dir", found)
+	}
+	got := drain()
+	if n := strings.Count(got, "WARN: parser override"); n != 1 {
+		t.Fatalf("x-only override dir warned %d times, want exactly 1 (the ReadDir WARN): %q", n, got)
+	}
+	if !strings.Contains(got, "skipping user overrides") {
+		t.Fatalf("x-only override dir was not warned as skipped for user-only overrides: %q", got)
+	}
+}
+
+// TestListWithMissingOverrideDirStaysSilent is the regression guard for the
+// normal case: no override dir at all must stay completely silent.
+func TestListWithMissingOverrideDirStaysSilent(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	drain := captureStderr(t)
+	defs, err := List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(defs) == 0 {
+		t.Fatal("List returned no embedded schemas")
+	}
+	if got := drain(); got != "" {
+		t.Fatalf("missing override dir produced output: %q", got)
 	}
 }
