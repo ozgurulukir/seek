@@ -2,12 +2,15 @@ package indexer
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	_ "github.com/mattn/go-sqlite3"
 	"github.com/ozgurulukir/seek/internal/extractor"
 	"github.com/ozgurulukir/seek/internal/source"
 	"github.com/ozgurulukir/seek/internal/store"
@@ -176,5 +179,441 @@ func TestSyncMarkdownCleanupErrorWording(t *testing.T) {
 	_, err = idx.SyncCollectionWithReport(context.Background(), col, nopLogger{})
 	if err == nil || !strings.Contains(err.Error(), "cleanup markdown documents:") {
 		t.Fatalf("err = %v, want it to contain %q", err, "cleanup markdown documents:")
+	}
+}
+
+// cancelAfterWriter succeeds on the first succeed upserts, then cancels
+// the context and reports its error, simulating a cancellation landing
+// mid-pass after some files already indexed.
+func cancelAfterWriter(cancel context.CancelFunc, succeed int) *fakeIndexWriter {
+	calls := 0
+	return &fakeIndexWriter{
+		upsertAndReplaceFunc: func(ctx context.Context, _ store.DocumentIndex) (int64, error) {
+			calls++
+			if calls > succeed {
+				cancel()
+				return 0, ctx.Err()
+			}
+			return int64(calls), nil
+		},
+	}
+}
+
+// okThenCancelExtractor returns result on the first Extract, then cancels
+// the context and reports its error on every subsequent call.
+type okThenCancelExtractor struct {
+	cancel context.CancelFunc
+	calls  int
+	result extractor.Result
+}
+
+func (e *okThenCancelExtractor) Extract(ctx context.Context, _ string) (extractor.Result, error) {
+	e.calls++
+	if e.calls > 1 {
+		e.cancel()
+		return extractor.Result{}, ctx.Err()
+	}
+	return e.result, nil
+}
+
+func (e *okThenCancelExtractor) Supports(string) bool { return true }
+func (e *okThenCancelExtractor) Name() string         { return "ok-then-cancel" }
+
+func openCancelTestStore(t *testing.T) (*store.Store, string, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "test.db")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		storetest.SkipIfFTS5Disabled(t, err)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db, tmp, dbPath
+}
+
+func writeCancelTestFile(t *testing.T, dir, name string, content []byte) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertCancelPreservedIndexed(t *testing.T, report SyncReport, err error, wantIndexed int) {
+	t.Helper()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if report.Indexed != wantIndexed {
+		t.Errorf("report.Indexed = %d, want %d (counts before cancellation must survive)", report.Indexed, wantIndexed)
+	}
+	// Handler flushed no failures; SyncCollectionWithReport adds the
+	// single collection-level failure for the aborted pass.
+	if report.Failed != 1 {
+		t.Errorf("report.Failed = %d, want 1 (collection-kind cancellation entry)", report.Failed)
+	}
+}
+
+// TestMarkdownCancelPreservesIndexedCount pins that a file indexed before
+// a cancellation on a later file still counts in the report.
+func TestMarkdownCancelPreservesIndexedCount(t *testing.T) {
+	root := t.TempDir()
+	writeCancelTestFile(t, root, "a.md", []byte("# A\n\nbody a\n"))
+	writeCancelTestFile(t, root, "b.md", []byte("# B\n\nbody b\n"))
+	db, tmp, dbPath := openCancelTestStore(t)
+	col, err := db.CreateCollection("notes", store.CollectionTypeMarkdown, root, "*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	idx := NewWithDependencies(cfgFromTest(t, tmp, dbPath), db, nil, cancelAfterWriter(cancel, 1))
+	idx.WithLogger(nopLogger{})
+
+	report, err := idx.SyncCollectionWithReport(ctx, col, nopLogger{})
+	assertCancelPreservedIndexed(t, report, err, 1)
+	assertNoFailureKind(t, report, "persistence")
+}
+
+// TestMarkdownCancelPreservesSkippedCount pins that an unchanged file
+// skipped before a cancellation on a later changed file still counts.
+func TestMarkdownCancelPreservesSkippedCount(t *testing.T) {
+	root := t.TempDir()
+	writeCancelTestFile(t, root, "a.md", []byte("# A\n\nbody a\n"))
+	writeCancelTestFile(t, root, "b.md", []byte("# B\n\nbody b\n"))
+	db, tmp, dbPath := openCancelTestStore(t)
+	col, err := db.CreateCollection("notes", store.CollectionTypeMarkdown, root, "*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed the index with the real writer so both files are current.
+	seedIdx := New(cfgFromTest(t, tmp, dbPath), db)
+	seedIdx.WithLogger(nopLogger{})
+	if _, err := seedIdx.SyncCollectionWithReport(context.Background(), col, nopLogger{}); err != nil {
+		t.Fatal(err)
+	}
+	// Change only b.md; a.md (lexically first) is skipped, then the
+	// cancelling writer aborts on b.md's upsert.
+	writeCancelTestFile(t, root, "b.md", []byte("# B\n\nbody b changed\n"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	idx := NewWithDependencies(cfgFromTest(t, tmp, dbPath), db, nil, cancelAfterWriter(cancel, 0))
+	idx.WithLogger(nopLogger{})
+
+	report, err := idx.SyncCollectionWithReport(ctx, col, nopLogger{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if report.Skipped != 1 {
+		t.Errorf("report.Skipped = %d, want 1 (skipped before cancellation must survive)", report.Skipped)
+	}
+	if report.Indexed != 0 {
+		t.Errorf("report.Indexed = %d, want 0", report.Indexed)
+	}
+	if report.Failed != 1 {
+		t.Errorf("report.Failed = %d, want 1 (collection-kind cancellation entry)", report.Failed)
+	}
+	assertNoFailureKind(t, report, "persistence")
+}
+
+// TestDocumentsCancelPreservesIndexedCount pins the same preservation for
+// the documents handler when extraction cancels on the second file.
+func TestDocumentsCancelPreservesIndexedCount(t *testing.T) {
+	root := t.TempDir()
+	writeCancelTestFile(t, root, "a.txt", []byte("body a\n"))
+	writeCancelTestFile(t, root, "b.txt", []byte("body b\n"))
+	db, tmp, dbPath := openCancelTestStore(t)
+	col, err := db.CreateCollection("docs", store.CollectionTypeDocuments, root, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ext := &okThenCancelExtractor{cancel: cancel, result: extractor.Result{Content: "extracted body\n", Title: "Doc"}}
+	idx := NewWithDependencies(cfgFromTest(t, tmp, dbPath), db, overrideResolverOf(ext), db)
+	idx.WithLogger(nopLogger{})
+
+	report, err := idx.SyncCollectionWithReport(ctx, col, nopLogger{})
+	assertCancelPreservedIndexed(t, report, err, 1)
+	assertNoFailureKind(t, report, "extraction")
+	assertNoFailureKind(t, report, "persistence")
+}
+
+// TestConversationCancelPreservesIndexedCount pins preservation for the
+// shared conversation loop when parsing cancels on the second file.
+func TestConversationCancelPreservesIndexedCount(t *testing.T) {
+	idx, _, col := cleanupTestIndexer(t)
+
+	dir := t.TempDir()
+	pathA := filepath.Join(dir, "a.jsonl")
+	pathB := filepath.Join(dir, "b.jsonl")
+	writeCancelTestFile(t, dir, "a.jsonl", []byte("alpha question\n"))
+	writeCancelTestFile(t, dir, "b.jsonl", []byte("beta question\n"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run := idx.newRun(ctx, nopLogger{})
+	calls := 0
+	err := idx.syncConversation(run, col,
+		func() ([]source.ConversationFile, []source.ScanIssue, error) {
+			return []source.ConversationFile{
+				{Path: pathA, Mtime: 100, ContentHash: "hash-a"},
+				{Path: pathB, Mtime: 100, ContentHash: "hash-b"},
+			}, nil, nil
+		},
+		func(string, int) (ConversationBatch, error) {
+			calls++
+			if calls > 1 {
+				cancel()
+				return ConversationBatch{}, ctx.Err()
+			}
+			return ConversationBatch{Text: "alpha question\n", Title: "Alpha", SessionID: "sess-a"}, nil
+		}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if run.report.Indexed != 1 {
+		t.Errorf("run.report.Indexed = %d, want 1 (indexed before cancellation must survive)", run.report.Indexed)
+	}
+	if run.report.Failed != 0 {
+		t.Errorf("run.report.Failed = %d, want 0 (handler adds no failure for a cancelled file)", run.report.Failed)
+	}
+	assertNoFailureKind(t, run.report, "scan")
+}
+
+// TestCodeCancelPreservesIndexedCount pins preservation for the code handler.
+func TestCodeCancelPreservesIndexedCount(t *testing.T) {
+	root := t.TempDir()
+	writeCancelTestFile(t, root, "a.go", []byte("package main\n\nfunc a() {}\n"))
+	writeCancelTestFile(t, root, "b.go", []byte("package main\n\nfunc b() {}\n"))
+	db, tmp, dbPath := openCancelTestStore(t)
+	col, err := db.CreateCollection("code", store.CollectionTypeCode, root, "*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	idx := NewWithDependencies(cfgFromTest(t, tmp, dbPath), db, nil, cancelAfterWriter(cancel, 1))
+	idx.WithLogger(nopLogger{})
+
+	report, err := idx.SyncCollectionWithReport(ctx, col, nopLogger{})
+	assertCancelPreservedIndexed(t, report, err, 1)
+	assertNoFailureKind(t, report, "persistence")
+}
+
+var cancelTestPNG = []byte{
+	0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+	0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+	0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+	0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+	0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+	0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+}
+
+// TestImageCancelPreservesIndexedCount pins preservation for the image handler.
+func TestImageCancelPreservesIndexedCount(t *testing.T) {
+	root := t.TempDir()
+	writeCancelTestFile(t, root, "a.png", cancelTestPNG)
+	writeCancelTestFile(t, root, "b.png", cancelTestPNG)
+	db, tmp, dbPath := openCancelTestStore(t)
+	col, err := db.CreateCollection("pics", store.CollectionTypeImages, root, "*.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	idx := NewWithDependencies(cfgFromTest(t, tmp, dbPath), db, nil, cancelAfterWriter(cancel, 1))
+	idx.WithLogger(nopLogger{})
+
+	report, err := idx.SyncCollectionWithReport(ctx, col, nopLogger{})
+	assertCancelPreservedIndexed(t, report, err, 1)
+	assertNoFailureKind(t, report, "persistence")
+}
+
+// TestPDFCancelPreservesIndexedCount pins preservation for the PDF handler
+// when extraction cancels on the second file.
+func TestPDFCancelPreservesIndexedCount(t *testing.T) {
+	root := t.TempDir()
+	writeCancelTestFile(t, root, "a.pdf", []byte("not a pdf at all\n"))
+	writeCancelTestFile(t, root, "b.pdf", []byte("not a pdf at all\n"))
+	db, tmp, dbPath := openCancelTestStore(t)
+	col, err := db.CreateCollection("docs", store.CollectionTypePDF, root, "*.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ext := &okThenCancelExtractor{cancel: cancel, result: extractor.Result{Content: "pdf body\n"}}
+	idx := NewWithDependencies(cfgFromTest(t, tmp, dbPath), db, overrideResolverOf(ext), db)
+	idx.WithLogger(nopLogger{})
+
+	report, err := idx.SyncCollectionWithReport(ctx, col, nopLogger{})
+	assertCancelPreservedIndexed(t, report, err, 1)
+	assertNoFailureKind(t, report, "extraction")
+	assertNoFailureKind(t, report, "persistence")
+}
+
+// TestParserCancelPreservesIndexedCount pins preservation for the parser
+// handler with a two-session external SQLite fixture (replicated here
+// because createFixtureExternalDB lives in the external indexer_test
+// package, while this file is package indexer).
+func TestParserCancelPreservesIndexedCount(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "seek.db")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		storetest.SkipIfFTS5Disabled(t, err)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	extPath := filepath.Join(tmp, "external.db")
+	createCancelParserFixture(t, extPath)
+
+	overrideDir := filepath.Join(tmp, ".config", "seek", "parsers")
+	if err := os.MkdirAll(overrideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+
+	schemaContent := fmt.Sprintf(`
+format: 1
+name: cancel-fixture
+description: test
+sources:
+  - driver: sqlite
+    paths: ["%s"]
+    versions:
+      - version: 1
+        sessions:
+          query: SELECT id, title, directory, parent_id, time_updated FROM session
+          id: id
+          title: title
+          cursor: time_updated
+          cursor_format: epoch_ms
+          metadata:
+            workspace: directory
+        messages:
+          query: |
+            SELECT json_extract(m.data,'$.role') AS role,
+                   json_extract(p.data,'$.text') AS content
+            FROM message m JOIN part p ON p.message_id = m.id
+            WHERE m.session_id = :session_id
+            ORDER BY m.time_created
+          role: role
+          content: content
+`, filepath.ToSlash(extPath))
+	if err := os.WriteFile(filepath.Join(overrideDir, "cancel-fixture.yaml"), []byte(schemaContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	col, err := db.CreateParserCollection("cancel-fixture-convs", extPath, "*", "cancel-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	idx := NewWithDependencies(cfgFromTest(t, tmp, dbPath), db, nil, cancelAfterWriter(cancel, 1))
+	idx.WithLogger(nopLogger{})
+
+	report, err := idx.SyncCollectionWithReport(ctx, col, nopLogger{})
+	assertCancelPreservedIndexed(t, report, err, 1)
+	assertNoFailureKind(t, report, "persistence")
+}
+
+func createCancelParserFixture(t *testing.T, path string) {
+	t.Helper()
+	os.Remove(path)
+	extDB, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatalf("open external: %v", err)
+	}
+	defer extDB.Close()
+
+	for _, stmt := range []string{
+		`CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, parent_id TEXT, time_updated INTEGER)`,
+		`CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT)`,
+		`CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT)`,
+	} {
+		if _, err := extDB.Exec(stmt); err != nil {
+			t.Fatalf("exec %q: %v", stmt, err)
+		}
+	}
+
+	ts := int64(1786216319613)
+	sessions := []struct{ id, title, msgID, text string }{
+		{"sess-a", "Alpha", "m1", "hello world a"},
+		{"sess-b", "Beta", "m2", "hello world b"},
+	}
+	for i, sess := range sessions {
+		partID := fmt.Sprintf("p%d", i+1)
+		if _, err := extDB.Exec(`INSERT INTO session (id, title, directory, parent_id, time_updated) VALUES (?, ?, ?, ?, ?)`,
+			sess.id, sess.title, "/project/a", "", ts); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := extDB.Exec(`INSERT INTO message (id, session_id, time_created, data) VALUES (?, ?, ?, ?)`,
+			sess.msgID, sess.id, ts, `{"role":"user"}`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := extDB.Exec(`INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?, ?, ?, ?, ?)`,
+			partID, sess.msgID, sess.id, ts, fmt.Sprintf(`{"type":"text","text":%q}`, sess.text)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestExtractorErrorPreservesScanIssuesCount pins that scanIssues recorded
+// by cleanupOrphansAfterScan are not dropped from report.Failed when
+// extractorFor returns an error before the per-file loop.
+func TestExtractorErrorPreservesScanIssuesCount(t *testing.T) {
+	cases := []struct {
+		name    string
+		colType store.CollectionType
+		pattern string
+		file    string
+	}{
+		{name: "documents", colType: store.CollectionTypeDocuments, pattern: "", file: "broken.txt"},
+		{name: "pdf", colType: store.CollectionTypePDF, pattern: "*.pdf", file: "broken.pdf"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			brokenPath := filepath.Join(root, tc.file)
+			if err := os.Symlink(filepath.Join(root, "missing-"+tc.file), brokenPath); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+
+			db, tmp, dbPath := openCancelTestStore(t)
+			col, err := db.CreateCollection(tc.name, tc.colType, root, tc.pattern)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			idx := NewWithDependencies(cfgFromTest(t, tmp, dbPath), db, nil, db)
+			idx.WithLogger(nopLogger{})
+
+			report, err := idx.SyncCollectionWithReport(context.Background(), col, nopLogger{})
+			if err == nil || !strings.Contains(err.Error(), "extractor:") {
+				t.Fatalf("err = %v, want extractor error", err)
+			}
+			// 1 scan issue recorded by cleanupOrphansAfterScan + 1 collection-level
+			// failure added by SyncCollectionWithReport.
+			if report.Failed != 2 {
+				t.Errorf("report.Failed = %d, want 2 (1 scan issue + 1 collection failure)", report.Failed)
+			}
+			if len(report.Errors) != 2 {
+				t.Errorf("len(report.Errors) = %d, want 2: %+v", len(report.Errors), report.Errors)
+			}
+		})
 	}
 }

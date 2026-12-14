@@ -25,12 +25,16 @@ func (idx *Indexer) syncDocuments(run *syncRun, col *store.Collection) error {
 		return err
 	}
 
+	var indexed, skipped, failed, unsupported int
+	failed += len(scanIssues)
+	defer func() {
+		run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Unsupported: unsupported, Failed: failed})
+	}()
+
 	ext, err := idx.extractorFor(col)
 	if err != nil {
 		return fmt.Errorf("extractor: %w", err)
 	}
-	var indexed, skipped, failed, unsupported int
-	failed += len(scanIssues)
 	for _, f := range files {
 		if err := run.ctx.Err(); err != nil {
 			return err
@@ -51,7 +55,6 @@ func (idx *Indexer) syncDocuments(run *syncRun, col *store.Collection) error {
 		}
 	}
 
-	run.addReport(SyncReport{Indexed: indexed, Skipped: skipped, Unsupported: unsupported, Failed: failed})
 	run.log.Printf("Documents: %d indexed, %d unchanged", indexed, skipped)
 	if unsupported > 0 {
 		run.log.Printf(", %d unsupported", unsupported)
