@@ -125,7 +125,7 @@ func (c *Client) UploadBatchFileContext(ctx context.Context, jsonlData []byte) (
 		return "", fmt.Errorf("upload failed %d: %s", resp.StatusCode, string(snippet))
 	}
 
-	respBody, err := readLimitedBody(resp.Body, maxBatchResponseBytes, "upload")
+	respBody, err := readLimitedBody(resp.Body, MaxBatchResponseBytes, "upload")
 	if err != nil {
 		return "", err
 	}
@@ -169,7 +169,7 @@ func (c *Client) CreateBatchContext(ctx context.Context, fileID string) (*BatchJ
 		return nil, fmt.Errorf("create batch failed %d: %s", resp.StatusCode, string(snippet))
 	}
 
-	respBody, err := readLimitedBody(resp.Body, maxBatchResponseBytes, "create batch")
+	respBody, err := readLimitedBody(resp.Body, MaxBatchResponseBytes, "create batch")
 	if err != nil {
 		return nil, err
 	}
@@ -216,7 +216,7 @@ func (c *Client) PollBatchContext(ctx context.Context, batchID string, onStatus 
 			return nil, fmt.Errorf("poll batch failed %d: %s", resp.StatusCode, string(snippet))
 		}
 
-		respBody, err := readLimitedBody(resp.Body, maxBatchResponseBytes, "poll")
+		respBody, err := readLimitedBody(resp.Body, MaxBatchResponseBytes, "poll")
 		resp.Body.Close()
 		if err != nil {
 			return nil, err
@@ -297,7 +297,7 @@ func (c *Client) DownloadBatchResultsContext(ctx context.Context, fileID string,
 		return nil, fmt.Errorf("download failed %d: %s", resp.StatusCode, string(snippet))
 	}
 
-	respBody, err := readLimitedBody(resp.Body, maxBatchResponseBytes, "download")
+	respBody, err := readLimitedBody(resp.Body, MaxBatchResponseBytes, "download")
 	if err != nil {
 		return nil, err
 	}
@@ -309,7 +309,7 @@ func (c *Client) DownloadBatchResultsContext(ctx context.Context, fileID string,
 	// the body cap can still grow the scanner buffer to that cap, so peak
 	// memory for that pathological case is roughly twice the body size.
 	scanner := bufio.NewScanner(bytes.NewReader(respBody))
-	scanner.Buffer(make([]byte, 64*1024), maxBatchResponseBytes)
+	scanner.Buffer(make([]byte, 64*1024), MaxBatchResponseBytes)
 
 	var parseErrors, apiErrors, lines int
 	for scanner.Scan() {

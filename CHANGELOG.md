@@ -84,6 +84,15 @@ All notable changes to `seek` are documented here. This follows
   per segment, and the keyset page size derives from the configured
   `Chunk.MaxSize` so one in-flight page stays within roughly one
   segment's byte budget (unchanged at the default chunk size).
+- **fix(pipeline): bound async batch segments by embedding dimension**: the
+  segment count bound was dimension-blind, so at >~8000 dims a 2000-chunk
+  segment's result payload could exceed the embed client's 256 MiB download
+  cap and every segment would fail identically, leaving such a config
+  unable to progress. The bound now derives from the configured embedding
+  dimensions against the shared `embed.MaxBatchResponseBytes` cap with 2x
+  headroom (unchanged at ≤4096 dims; 8192 dims yields 1024 chunks, 16384
+  yields 512). The cap constant is exported from `internal/embed` so the
+  pipeline bound and the download limit share one source of truth.
 - **fix(indexer): propagate cancellation swallowed on a handler's last
   file**: per-file failures (skip check, extract, upsert) are recorded and
   the loop continues, with cancellation only detected at the top of the

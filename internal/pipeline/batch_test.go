@@ -406,6 +406,53 @@ func TestNewDerivesPageSizeFromChunkMaxSize(t *testing.T) {
 	}
 }
 
+// TestBatchSegmentChunksForDimensions pins the dimension-aware segment
+// bound: at realistic dimensions the 2000-chunk maximum is unchanged, at
+// extreme dimensions the segment shrinks so one job's result payload stays
+// under half the embed client's download cap, and an absurd dimension
+// value cannot overflow the per-vector size multiplication.
+func TestBatchSegmentChunksForDimensions(t *testing.T) {
+	cases := []struct {
+		dims int
+		want int
+	}{
+		{0, batchSegmentMaxChunks},
+		{-1, batchSegmentMaxChunks},
+		{1024, batchSegmentMaxChunks},
+		{4096, batchSegmentMaxChunks},
+		{4194, batchSegmentMaxChunks}, // last dim before dropping below batchSegmentMaxChunks
+		{4195, 1999},                  // first dim below batchSegmentMaxChunks
+		{8192, 1024},
+		{16384, 512},
+		{8388608, 1}, // exact budget/batchDownloadBytesPerFloat boundary
+		{1 << 30, 1},
+	}
+	for _, tc := range cases {
+		if got := batchSegmentChunksForDimensions(tc.dims); got != tc.want {
+			t.Errorf("batchSegmentChunksForDimensions(%d) = %d, want %d", tc.dims, got, tc.want)
+		}
+	}
+}
+
+// TestNewDerivesBatchSegmentSizeFromDimensions pins the New() wiring: the
+// configured embedding dimensions reach the pipeline's batchSegmentSize
+// field (the pure derivation alone would not catch a disconnected New),
+// and a nil config or omitted dimensions keep the default segment bound.
+func TestNewDerivesBatchSegmentSizeFromDimensions(t *testing.T) {
+	cfg := &config.AppConfig{Config: config.Config{}}
+	cfg.Config.Embedding.Dimensions = 16384
+	if got := New(cfg, nil, nil, embed.Provider{}).batchSegmentSize; got != 512 {
+		t.Errorf("New with 16384 dims: batchSegmentSize = %d, want 512", got)
+	}
+	defaultCfg := &config.AppConfig{Config: config.Config{}}
+	if got := New(defaultCfg, nil, nil, embed.Provider{}).batchSegmentSize; got != batchSegmentMaxChunks {
+		t.Errorf("New with omitted dims: batchSegmentSize = %d, want %d", got, batchSegmentMaxChunks)
+	}
+	if got := New(nil, nil, nil, embed.Provider{}).batchSegmentSize; got != batchSegmentMaxChunks {
+		t.Errorf("New with nil cfg: batchSegmentSize = %d, want %d", got, batchSegmentMaxChunks)
+	}
+}
+
 // TestBatchPassExactSegmentMultiple pins the boundary where the pending
 // count is an exact multiple of the segment size: the final flush must not
 // emit an empty provider job, and nothing stays pending.
