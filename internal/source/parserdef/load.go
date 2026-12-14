@@ -136,6 +136,9 @@ func List() ([]LoadedDef, error) {
 // The probe-to-read window is a TOCTOU race, but the worst outcome is a
 // duplicate WARN, never a wrong schema.
 func overrideDirBlocked(dir string) (bool, error) {
+	if dir == "" {
+		return false, nil
+	}
 	for path := dir; ; {
 		// A missing or unreachable ancestor (ENOENT/ENOTDIR/EACCES)
 		// says nothing on its own — keep walking; only an existing
@@ -153,6 +156,10 @@ func overrideDirBlocked(dir string) (bool, error) {
 	_, err := os.Stat(filepath.Join(dir, ".seek-probe-missing"))
 	if err == nil || errors.Is(err, fs.ErrNotExist) {
 		return false, nil
+	}
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return true, &fs.PathError{Op: pe.Op, Path: dir, Err: pe.Err}
 	}
 	return true, err
 }

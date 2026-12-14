@@ -404,7 +404,7 @@ func TestListWithUnreadableOverrideDirWarns(t *testing.T) {
 	if n := strings.Count(got, "WARN: parser override"); n != 1 {
 		t.Fatalf("shadowed override dir warned %d times, want exactly 1: %q", n, got)
 	}
-	if runtime.GOOS != "windows" && !strings.Contains(got, "skipping user overrides") {
+	if !strings.Contains(got, "skipping user overrides") {
 		t.Fatalf("unreadable override dir was not warned: %q", got)
 	}
 }
@@ -536,6 +536,9 @@ func TestListWithUnreadableOverrideDirPermissionsWarnsOnce(t *testing.T) {
 			}
 			if !strings.Contains(got, "skipping user overrides") {
 				t.Fatalf("unreadable override dir (mode %s) was not warned as skipped: %q", tt.name, got)
+			}
+			if strings.Contains(got, ".seek-probe-missing") {
+				t.Fatalf("unreadable override dir (mode %s) leaked probe filename: %q", tt.name, got)
 			}
 		})
 	}
