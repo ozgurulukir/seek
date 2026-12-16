@@ -5,6 +5,13 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(indexer): count a committed document and skip the WARN when a
+  cancellation lands in semantic-state recording**: at the three sync-path
+  `recordSemanticSyncState` call sites the document upsert had already
+  committed, but a cancellation during the auxiliary state write emitted a
+  WARN for the expected cancellation and dropped the document from
+  `SyncReport.Indexed`. The committed document now counts as indexed and
+  the pass aborts with the context error without warning.
 - **fix(source): warn in `Load()` when a plain file shadows the parser
   override dir**: `Load` decided "no override" from `fs.ErrNotExist` plus a
   single `Stat` of the override file, so on Windows a plain file at

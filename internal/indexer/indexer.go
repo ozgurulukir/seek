@@ -491,16 +491,17 @@ func (idx *Indexer) syncConversation(
 			failed++
 			continue
 		}
+		// The document is committed; count it before recording auxiliary
+		// semantic state so a cancellation below cannot undercount the report.
+		indexed++
 		if text != "" {
 			if err := idx.recordSemanticSyncState(run, col.Type, docID, request.FastFields, enrichChunks); err != nil {
-				run.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
 				if ctxErr := run.ctx.Err(); ctxErr != nil {
 					return ctxErr
 				}
+				run.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
 			}
 		}
-
-		indexed++
 	}
 
 	run.log.Printf("  Synced: %d indexed, %d unchanged", indexed, skipped)

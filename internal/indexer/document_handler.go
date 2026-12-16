@@ -41,6 +41,11 @@ func (idx *Indexer) syncDocuments(run *syncRun, col *store.Collection) error {
 		}
 		status, err := idx.syncDocumentFile(run, col, f, ext)
 		if err != nil {
+			// A document committed before the cancellation still counts
+			// as indexed; the error aborts the pass either way.
+			if status == docStatusIndexed {
+				indexed++
+			}
 			return err
 		}
 		switch status {
@@ -130,10 +135,13 @@ func (idx *Indexer) syncDocumentFile(run *syncRun, col *store.Collection, f sour
 		return docStatusFailed, nil
 	}
 	if err := idx.recordSemanticSyncState(run, col.Type, docID, fastFields, docChunks); err != nil {
-		run.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
 		if ctxErr := run.ctx.Err(); ctxErr != nil {
-			return docStatusFailed, ctxErr
+			// The document is already committed; report it as indexed so
+			// the partial report stays truthful, and abort without a WARN
+			// for an expected cancellation.
+			return docStatusIndexed, ctxErr
 		}
+		run.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
 	}
 	return docStatusIndexed, nil
 }

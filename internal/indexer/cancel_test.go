@@ -40,6 +40,20 @@ func assertNoFailureKind(t *testing.T, report SyncReport, kind string) {
 	}
 }
 
+// assertNoWarnContaining fails when any captured log line contains substr.
+// Warnings unrelated to the cancellation (e.g. the semantic service being
+// unreachable) are allowed; the one for the expected cancellation is not.
+func assertNoWarnContaining(t *testing.T, capture *warnCapture, substr string) {
+	t.Helper()
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	for _, msg := range capture.got {
+		if strings.Contains(msg, substr) {
+			t.Errorf("spurious WARN for an expected cancellation: %q", msg)
+		}
+	}
+}
+
 // TestMarkdownCancelDuringUpsertOnLastFileReturnsContextError pins that a
 // cancellation landing during the last file's upsert aborts the pass with
 // the context error instead of recording a spurious persistence failure
@@ -317,6 +331,120 @@ func TestMarkdownCancelPreservesSkippedCount(t *testing.T) {
 		t.Errorf("report.Failed = %d, want 1 (collection-kind cancellation entry)", report.Failed)
 	}
 	assertNoFailureKind(t, report, "persistence")
+}
+
+// TestDocumentsCancelDuringSemanticStateCountsIndexed pins that a
+// cancellation landing after the document upsert committed (inside
+// recordSemanticSyncState) neither warns about the expected cancellation
+// nor drops the committed document from report.Indexed.
+func TestDocumentsCancelDuringSemanticStateCountsIndexed(t *testing.T) {
+	root := t.TempDir()
+	writeCancelTestFile(t, root, "only.txt", []byte("body\n"))
+	db, tmp, dbPath := openCancelTestStore(t)
+	col, err := db.CreateCollection("docs", store.CollectionTypeDocuments, root, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := cfgFromTest(t, tmp, dbPath)
+	// Semantic enabled makes the handler record state even without fast
+	// fields, so the write path runs against the cancelled context.
+	cfg.Config.Semantic.Enabled = true
+	writer := &fakeIndexWriter{
+		upsertAndReplaceFunc: func(context.Context, store.DocumentIndex) (int64, error) {
+			cancel() // the document committed, then the run was cancelled
+			return 1, nil
+		},
+	}
+	idx := NewWithDependencies(cfg, db, overrideResolverOf(mockExtractor{}), writer)
+	idx.WithLogger(nopLogger{})
+
+	capture := &warnCapture{}
+	report, err := idx.SyncCollectionWithReport(ctx, col, capture)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if report.Indexed != 1 {
+		t.Errorf("report.Indexed = %d, want 1 (committed document must survive cancellation)", report.Indexed)
+	}
+	assertNoWarnContaining(t, capture, "record semantic state")
+	assertNoFailureKind(t, report, "persistence")
+}
+
+// TestPDFCancelDuringSemanticStateCountsIndexed pins the same contract for
+// the PDF handler's local indexed counter.
+func TestPDFCancelDuringSemanticStateCountsIndexed(t *testing.T) {
+	root := t.TempDir()
+	writeCancelTestFile(t, root, "a.pdf", []byte("not a pdf at all\n"))
+	db, tmp, dbPath := openCancelTestStore(t)
+	col, err := db.CreateCollection("docs", store.CollectionTypePDF, root, "*.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := cfgFromTest(t, tmp, dbPath)
+	cfg.Config.Semantic.Enabled = true
+	writer := &fakeIndexWriter{
+		upsertAndReplaceFunc: func(context.Context, store.DocumentIndex) (int64, error) {
+			cancel()
+			return 1, nil
+		},
+	}
+	ext := &okThenCancelExtractor{cancel: cancel, result: extractor.Result{Content: "pdf body\n"}}
+	idx := NewWithDependencies(cfg, db, overrideResolverOf(ext), writer)
+	idx.WithLogger(nopLogger{})
+
+	capture := &warnCapture{}
+	report, err := idx.SyncCollectionWithReport(ctx, col, capture)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if report.Indexed != 1 {
+		t.Errorf("report.Indexed = %d, want 1 (committed document must survive cancellation)", report.Indexed)
+	}
+	assertNoWarnContaining(t, capture, "record semantic state")
+	assertNoFailureKind(t, report, "persistence")
+}
+
+// TestConversationCancelDuringSemanticStateCountsIndexed pins the same
+// contract for the shared conversation loop.
+func TestConversationCancelDuringSemanticStateCountsIndexed(t *testing.T) {
+	idx, _, col := cleanupTestIndexer(t)
+	idx.cfg.Config.Semantic.Enabled = true
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session.jsonl")
+	writeCancelTestFile(t, dir, "session.jsonl", []byte("alpha question\n"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	capture := &warnCapture{}
+	run := idx.newRun(ctx, capture)
+	run.writer = &fakeIndexWriter{
+		upsertAndReplaceFunc: func(context.Context, store.DocumentIndex) (int64, error) {
+			cancel()
+			return 1, nil
+		},
+	}
+	err := idx.syncConversation(run, col,
+		func() ([]source.ConversationFile, []source.ScanIssue, error) {
+			return []source.ConversationFile{{Path: path, Mtime: 100, ContentHash: "hash-v1"}}, nil, nil
+		},
+		func(string, int) (ConversationBatch, error) {
+			return ConversationBatch{Text: "alpha question\n", Title: "Alpha", SessionID: "sess-a"}, nil
+		}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if run.report.Indexed != 1 {
+		t.Errorf("run.report.Indexed = %d, want 1 (committed document must survive cancellation)", run.report.Indexed)
+	}
+	assertNoWarnContaining(t, capture, "record semantic state")
+	assertNoFailureKind(t, run.report, "persistence")
 }
 
 // TestDocumentsCancelPreservesIndexedCount pins the same preservation for
