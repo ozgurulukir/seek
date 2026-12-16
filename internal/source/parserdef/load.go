@@ -56,8 +56,13 @@ func isAbsentOverride(path string, err error) bool {
 // way to name the shadowing component.
 func nonDirComponent(path string) (string, bool) {
 	for p := path; ; {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return p, true
+		if info, err := os.Stat(p); err == nil {
+			if !info.IsDir() {
+				return p, true
+			}
+			// Every ancestor of an existing directory is a directory, so
+			// the walk can stop at the first one that resolves.
+			return "", false
 		}
 		parent := filepath.Dir(p)
 		if parent == p {

@@ -376,9 +376,10 @@ func TestLoadMissingOverrideStaysSilent(t *testing.T) {
 // TestLoadWithPlainFileOverrideAncestorWarns pins the Load-side counterpart
 // of TestListWithUnreadableOverrideDirWarns: a plain file where the override
 // dir or one of its ancestors should be must warn and fall back to the
-// embedded schema on every platform. On Windows the read fails with
-// ERROR_PATH_NOT_FOUND (fs.ErrNotExist), so this only passes when the loader
-// walks ancestors instead of trusting the error alone.
+// embedded schema on every platform. On Unix the read already fails with
+// ENOTDIR; on Windows it fails with ERROR_PATH_NOT_FOUND (fs.ErrNotExist), so
+// only the Windows run depends on the loader walking ancestors instead of
+// trusting the error alone.
 func TestLoadWithPlainFileOverrideAncestorWarns(t *testing.T) {
 	tests := []struct {
 		name  string
