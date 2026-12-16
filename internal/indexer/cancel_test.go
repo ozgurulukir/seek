@@ -394,8 +394,9 @@ func TestPDFCancelDuringSemanticStateCountsIndexed(t *testing.T) {
 			return 1, nil
 		},
 	}
-	ext := &okThenCancelExtractor{cancel: cancel, result: extractor.Result{Content: "pdf body\n"}}
-	idx := NewWithDependencies(cfg, db, overrideResolverOf(ext), writer)
+	// The cancellation lands in the semantic-state write (fake writer), not
+	// in extraction, so a plain extractor is enough here.
+	idx := NewWithDependencies(cfg, db, overrideResolverOf(mockExtractor{}), writer)
 	idx.WithLogger(nopLogger{})
 
 	capture := &warnCapture{}
@@ -418,6 +419,7 @@ func TestConversationCancelDuringSemanticStateCountsIndexed(t *testing.T) {
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "session.jsonl")
+	// CountLinesContext reads the file, so it must exist on disk.
 	writeCancelTestFile(t, dir, "session.jsonl", []byte("alpha question\n"))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -445,6 +447,53 @@ func TestConversationCancelDuringSemanticStateCountsIndexed(t *testing.T) {
 	}
 	assertNoWarnContaining(t, capture, "record semantic state")
 	assertNoFailureKind(t, run.report, "persistence")
+}
+
+// TestDocumentsSemanticStateErrorWarnsAndContinues pins the
+// non-cancellation branch: a failed semantic-state write for a committed
+// document still warns and keeps the pass going, and the document stays
+// counted as indexed.
+func TestDocumentsSemanticStateErrorWarnsAndContinues(t *testing.T) {
+	root := t.TempDir()
+	writeCancelTestFile(t, root, "a.txt", []byte("body a\n"))
+	writeCancelTestFile(t, root, "b.txt", []byte("body b\n"))
+	db, tmp, dbPath := openCancelTestStore(t)
+	col, err := db.CreateCollection("docs", store.CollectionTypeDocuments, root, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := cfgFromTest(t, tmp, dbPath)
+	cfg.Config.Semantic.Enabled = true
+	// The fake writer reports a docID that was never persisted, so recording
+	// the semantic state fails with a real (non-context) error per file.
+	writer := &fakeIndexWriter{
+		upsertAndReplaceFunc: func(context.Context, store.DocumentIndex) (int64, error) {
+			return 1, nil
+		},
+	}
+	idx := NewWithDependencies(cfg, db, overrideResolverOf(mockExtractor{}), writer)
+	idx.WithLogger(nopLogger{})
+
+	capture := &warnCapture{}
+	report, err := idx.SyncCollectionWithReport(context.Background(), col, capture)
+	if err != nil {
+		t.Fatalf("err = %v, want nil (semantic-state errors warn and continue)", err)
+	}
+	if report.Indexed != 2 {
+		t.Errorf("report.Indexed = %d, want 2", report.Indexed)
+	}
+	capture.mu.Lock()
+	warns := 0
+	for _, msg := range capture.got {
+		if strings.Contains(msg, "record semantic state") {
+			warns++
+		}
+	}
+	capture.mu.Unlock()
+	if warns != 2 {
+		t.Errorf("semantic-state WARNs = %d, want 2 (one per committed document)", warns)
+	}
 }
 
 // TestDocumentsCancelPreservesIndexedCount pins the same preservation for

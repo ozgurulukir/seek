@@ -83,7 +83,9 @@ const (
 // syncDocumentFile indexes one document and reports its outcome. A
 // non-nil error means the run context was cancelled during a per-file
 // operation: the caller aborts the pass with it instead of recording a
-// spurious per-file failure for a file that was never really attempted.
+// spurious per-file failure. The status stays meaningful alongside the
+// error: a document committed before the cancellation reports
+// docStatusIndexed, and the caller counts it before aborting.
 func (idx *Indexer) syncDocumentFile(run *syncRun, col *store.Collection, f source.DocumentFile, ext extractor.Extractor) (docSyncStatus, error) {
 	_, unchanged, err := idx.skipUnchanged(run, col, f.Path, f.ContentHash, f.Mtime)
 	if err != nil {
