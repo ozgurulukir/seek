@@ -179,14 +179,16 @@ func (idx *Indexer) syncPdf(run *syncRun, col *store.Collection) error {
 			failed++
 			continue
 		}
+		// The document is committed; count it before recording auxiliary
+		// semantic state so a cancellation below cannot undercount the report.
+		indexed++
 		if err := idx.recordSemanticSyncState(run, col.Type, docID, fastFields, indexChunks); err != nil {
-			run.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
 			if ctxErr := run.ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
+			run.warnf("  WARN: record semantic state %s: %v\n", f.Path, err)
 		}
 
-		indexed++
 		if pageCount > 0 {
 			run.log.Printf("  Indexed %s (%d pages)\n", f.Name, pageCount)
 		} else {
