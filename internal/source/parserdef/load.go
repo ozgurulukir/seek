@@ -39,7 +39,32 @@ func isAbsentOverride(path string, err error) bool {
 	if _, statErr := os.Stat(path); statErr == nil {
 		return false
 	}
+	// On Windows a plain file at an ancestor makes the read and the stat
+	// above both fail with ERROR_PATH_NOT_FOUND (fs.ErrNotExist), hiding
+	// the override behind a "missing" error: walk ancestors so the shape
+	// still warns here, as it does on Unix (ENOTDIR).
+	if _, blocked := nonDirComponent(filepath.Dir(path)); blocked {
+		return false
+	}
 	return true
+}
+
+// nonDirComponent walks path and its ancestors and returns the first
+// component that exists but is not a directory. Deeper paths under a
+// plain file surface as ENOTDIR on Unix and as ERROR_PATH_NOT_FOUND
+// (fs.ErrNotExist) on Windows, so an explicit walk is the only portable
+// way to name the shadowing component.
+func nonDirComponent(path string) (string, bool) {
+	for p := path; ; {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p, true
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return "", false
+		}
+		p = parent
+	}
 }
 
 // warnOverrideUnreadable surfaces override files that exist but cannot be
@@ -121,8 +146,9 @@ func List() ([]LoadedDef, error) {
 //   - a plain file at the override dir or any ancestor (e.g.
 //     ~/.config/seek is a file): Stat(dir) alone fails ENOTDIR on Unix
 //     (and surfaces as ErrNotExist on Windows, where ENOTDIR maps onto
-//     it), so walk ancestors and synthesize the error when one exists
-//     but is not a directory — this covers Windows deterministically.
+//     it), so nonDirComponent walks ancestors and names the component
+//     that exists but is not a directory — this covers Windows
+//     deterministically.
 //   - a dir without execute permission (000 or r-only 444): Stat(dir)
 //     succeeds, but Stat of a child fails EACCES. Probe an improbable
 //     missing child: ErrPermission means blocked; ErrNotExist means
@@ -139,19 +165,8 @@ func overrideDirBlocked(dir string) (bool, error) {
 	if dir == "" {
 		return false, nil
 	}
-	for path := dir; ; {
-		// A missing or unreachable ancestor (ENOENT/ENOTDIR/EACCES)
-		// says nothing on its own — keep walking; only an existing
-		// non-directory blocks here. The child probe below catches
-		// the permission shapes.
-		if info, err := os.Stat(path); err == nil && !info.IsDir() {
-			return true, fmt.Errorf("not a directory: %s", path)
-		}
-		parent := filepath.Dir(path)
-		if parent == path {
-			break
-		}
-		path = parent
+	if blockedPath, blocked := nonDirComponent(dir); blocked {
+		return true, fmt.Errorf("not a directory: %s", blockedPath)
 	}
 	_, err := os.Stat(filepath.Join(dir, ".seek-probe-missing"))
 	if err == nil || errors.Is(err, fs.ErrNotExist) {

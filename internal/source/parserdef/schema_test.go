@@ -2,6 +2,7 @@ package parserdef
 
 import (
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -369,6 +370,70 @@ func TestLoadMissingOverrideStaysSilent(t *testing.T) {
 	}
 	if got := drain(); got != "" {
 		t.Fatalf("missing override produced output: %q", got)
+	}
+}
+
+// TestLoadWithPlainFileOverrideAncestorWarns pins the Load-side counterpart
+// of TestListWithUnreadableOverrideDirWarns: a plain file where the override
+// dir or one of its ancestors should be must warn and fall back to the
+// embedded schema on every platform. On Windows the read fails with
+// ERROR_PATH_NOT_FOUND (fs.ErrNotExist), so this only passes when the loader
+// walks ancestors instead of trusting the error alone.
+func TestLoadWithPlainFileOverrideAncestorWarns(t *testing.T) {
+	tests := []struct {
+		name  string
+		plain string // path under the temp home turned into a plain file
+	}{
+		{name: "override dir is a file", plain: filepath.Join(".config", "seek", "parsers")},
+		{name: "override dir ancestor is a file", plain: filepath.Join(".config", "seek")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpHome := t.TempDir()
+			t.Setenv("HOME", tmpHome)
+			t.Setenv("USERPROFILE", tmpHome)
+
+			plainPath := filepath.Join(tmpHome, tc.plain)
+			if err := os.MkdirAll(filepath.Dir(plainPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(plainPath, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			drain := captureStderr(t)
+			def, err := Load("opencode")
+			if err != nil {
+				t.Fatalf("Load must fall back to the embedded schema: %v", err)
+			}
+			if def.Name != "opencode" {
+				t.Errorf("Name = %q, want the embedded opencode schema", def.Name)
+			}
+			got := drain()
+			if !strings.Contains(got, "WARN: parser override") || !strings.Contains(got, "using embedded schema") {
+				t.Fatalf("shadowed override was not warned: %q", got)
+			}
+		})
+	}
+}
+
+// TestIsAbsentOverrideWithPlainAncestor pins the Windows error mapping
+// directly and portably: ERROR_PATH_NOT_FOUND arrives as a bare
+// fs.ErrNotExist, so a plain-file ancestor must read as
+// present-but-unreadable even when the error carries no ENOTDIR, while a
+// genuinely missing path stays absent (silent).
+func TestIsAbsentOverrideWithPlainAncestor(t *testing.T) {
+	tmp := t.TempDir()
+	plain := filepath.Join(tmp, "seek")
+	if err := os.WriteFile(plain, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if isAbsentOverride(filepath.Join(plain, "parsers", "opencode.yaml"), fs.ErrNotExist) {
+		t.Error("plain-file ancestor treated as absent; Windows Load would stay silent")
+	}
+	if !isAbsentOverride(filepath.Join(tmp, "missing", "opencode.yaml"), fs.ErrNotExist) {
+		t.Error("genuinely missing override treated as present; Load would warn spuriously")
 	}
 }
 

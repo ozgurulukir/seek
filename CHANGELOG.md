@@ -5,6 +5,14 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+- **fix(source): warn in `Load()` when a plain file shadows the parser
+  override dir**: `Load` decided "no override" from `fs.ErrNotExist` plus a
+  single `Stat` of the override file, so on Windows a plain file at
+  `~/.config/seek/parsers` (or an ancestor) made both the read and the stat
+  fail with the same `ERROR_PATH_NOT_FOUND` mapping and the fallback to the
+  embedded schema stayed silent, diverging from Unix `Load` and from
+  `List`. The ancestor walk `List` already used is now shared, so the
+  shadowing component is named and warned on every platform.
 - **fix(indexer): preserve Indexed/Skipped counts when a handler aborts on
   cancellation**: every format handler accumulated its indexed, skipped,
   and failed counts in locals and flushed them to the SyncReport only
