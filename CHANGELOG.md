@@ -5,6 +5,8 @@ All notable changes to `seek` are documented here. This follows
 
 ## [Unreleased]
 
+## [0.6.14] - 2026-12-17
+
 - **fix(indexer): count a committed document and skip the WARN when a
   cancellation lands in semantic-state recording**: at the three sync-path
   `recordSemanticSyncState` call sites the document upsert had already
